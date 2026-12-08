@@ -160,7 +160,7 @@ If you expect QMD but keep seeing builtin, run `/agent:doctor` — it probes the
 
 ## How ClawCode talks to QMD
 
-`lib/qmd-manager.ts` shells out to the `qmd` CLI. Queries go over stdin, results come back as JSON on stdout. We parse, map to the same `SearchResult` shape as builtin, and return them through the same `searchMemory` entry point — so code that calls `memory_search` has no idea which backend served the result.
+`lib/qmd-manager.ts` shells out to the `qmd` CLI as `qmd <searchMode> --json -n <limit> -- <query>` (`-n` is qmd's result cap; `--` keeps a query that starts with `-` from being read as an option). Results come back as JSON on stdout. qmd 2.x prints each hit as `file` (`qmd://<collection>/<path>`), `line`, `score` and a `snippet` whose first line is a header such as `@@ -114,4 @@ (113 before, 96 after)` — the excerpt starts at line 114 and covers 4 lines. We strip the header, keep the text, cite `#L114-L117`, and map the collection path back to the workspace path the rest of the plugin uses (`memory/…`, `MEMORY.md`, `extra:<dir>/…`, the same logical paths as the builtin index), including file names qmd rewrote (its `handelize`: runs of spaces and punctuation become `-`, emoji become hex code points, `___` becomes `/`). A hit from one of the plugin's collections keeps that logical path even when its file is gone or cannot be identified, so channel logs keep their channel provenance; a hit that cannot be placed in the workspace or an `extraPath` (another collection, a path outside both) is dropped rather than returned with text and no provenance. The older `{path, content, start_line, end_line}` shape is still read. Hits then go through the same `SearchResult` shape and `searchMemory` entry point as builtin — so code that calls `memory_search` has no idea which backend served the result.
 
 When both backends would find something, QMD wins — we only fall back to builtin when QMD returns empty or errors.
 
@@ -198,6 +198,7 @@ You can't literally run both backends for the same query — `memory.backend` is
 | Queries fall back to builtin silently | QMD timeout or error | Check logs, increase `limits.timeoutMs`, try `searchMode: "search"` for speed |
 | First search takes 60s+ | Model download in progress | One-time. Subsequent queries fast. |
 | `agent_status` shows `QMD (vsearch)` but results look keyword-ish | QMD serving fallback internally | Restart with `/mcp`, check memory has been indexed |
+| `memory_search` lists `qmd://memory/…#L1-L1` hits with no text | Plugin older than this fix reading qmd 2.x output with the old field names | Update the plugin; the citations become `memory/<file>#L<start>-L<end>` with the excerpt |
 | Recent daily logs never show up in `memory_search` | Index not refreshed, or the `memory` collection points at another directory | `/agent:doctor` shows the collection path and the last refresh; `/agent:doctor --fix` re-points the collection and refreshes now |
 | Changed `memory.backend` but still see `builtin` | Didn't `/mcp` after change | Critical key — requires reload. Run `/mcp` now. |
 | `sessions.enabled: true` exploding memory | Too many transcripts indexed | Set `retentionDays` or disable sessions |

@@ -32,6 +32,17 @@ fallback_warn() {
   exit 0
 }
 
+# SessionStart payload (JSON on stdin): only `.source` is used — startup,
+# resume, clear or compact. Never wait on an interactive terminal.
+HOOK_INPUT=""
+if [[ ! -t 0 ]]; then
+  HOOK_INPUT=$(cat 2>/dev/null || true)
+fi
+SESSION_SOURCE=""
+if [[ -n "$HOOK_INPUT" ]] && command -v jq >/dev/null 2>&1; then
+  SESSION_SOURCE=$(printf '%s' "$HOOK_INPUT" | jq -r '.source // empty' 2>/dev/null || true)
+fi
+
 # --- 0. SESSION BANNER (every session, English, additive) ---
 # Emits a 4-line header so the agent knows which ClawCode version it is
 # running and where to find docs / issues. Version is read at runtime
@@ -116,6 +127,29 @@ if [[ -n "$PRUNE_OUT" ]]; then
   if [[ -n "$SUSPECT_LINES" ]]; then
     echo "[clawcode] Date-shaped reminders that look already expired (NOT auto-removed — verify with the user, then /agent:crons delete <key>):"
     printf '%s\n' "$SUSPECT_LINES" | sed 's/^/  /'
+  fi
+fi
+
+# --- 4c. MISSED ONE-SHOT REMINDERS (best-effort, independent of the envelope) ---
+# prune-expired retires a one-shot whose time passed without firing as
+# "missed" (hooks/cron-fired.sh stamps firedAt when Claude Code submits a
+# reminder's prompt; Claude Code never catches up a one-shot that came due
+# while it was closed). They are shown here until the user has been told
+# (`writeback.sh missed --ack`). Skipped after /clear and compaction: the same
+# Claude Code process may still be holding a prompt that came due while it
+# was busy, and the heartbeat reports whatever is still missed later. At
+# startup/resume nothing can still be queued, so no grace period applies.
+if [[ "$SESSION_SOURCE" != "clear" && "$SESSION_SOURCE" != "compact" ]]; then
+  MISSED_LINES=$(bash "$WRITEBACK" missed --grace 0 2>/dev/null | grep '^missed key=' || true)
+  if [[ -n "$MISSED_LINES" ]]; then
+    cat <<MISSED
+=== CLAWCODE MISSED REMINDERS ===
+These one-shot reminders never fired — Claude Code was not running (or was busy) at their time — and were taken off the schedule; nothing will send them later:
+$(printf '%s\n' "$MISSED_LINES" | sed 's/^/  /')
+Tell the user about each one now, in their language, on the channel the reminder was meant for when its prompt names one (for example: "Missed reminder: <what>, was due <due>"; the full prompt is printed by: bash "$WRITEBACK" missed --show <key>). If a reminder asked you to do something (send a message, run a task), do NOT do it on your own: say it did not run and offer to do it now. Outside the user's active hours (heartbeat.activeHours in agent-config.json) leave them for the heartbeat, which reports them inside the window. After telling the user, acknowledge each one so it is not reported again:
+  bash "$WRITEBACK" missed --ack <key>
+
+MISSED
   fi
 fi
 
@@ -227,11 +261,10 @@ The cron registry at memory/crons.json is the source of truth; this envelope car
 IMPORTANT: these steps are a SINGLE unit of work. If you reply to an interleaved message mid-reconcile, you MUST resume at the next pending STEP in the same turn — never end the turn while the last audit reports orphaned>0 and STEP 5's retry has not run. Until then you are NOT done.
 
 STEP 1: Call ToolSearch with query "select:CronList,CronCreate,CronDelete".
-STEP 2: Call CronList. It prints one line per live job, either "<id> — <cron> (recurring|one-shot) [session-only]: <prompt>" or, in newer Claude Code, "<id> — <schedule in words or cron> (recurring|one-shot) [session-only], next run <time>: <prompt cut at ~80 chars>…". Empty state is the literal "No scheduled jobs.".
-STEP 3: Pipe the FULL CronList output (verbatim) to: bash $WRITEBACK audit
-        It matches jobs to entries by task id (schedule/prompt text is informational), refreshes lastSeenAlive, relinks entries that survived under a new id, persists the result, and prints "orphan key=…" / "blocked key=…" lines plus "audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M".
+STEP 2: Call CronList. ClawCode's PostToolUse hook audits the result by itself and adds a "[clawcode] CronList auto-audit" block next to the output — do NOT pipe the listing to audit yourself. The audit matches jobs to entries by task id, refreshes lastSeenAlive, relinks entries that survived under a new id, persists the result, and prints "orphan key=…" / "blocked key=…" lines plus "audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M".
+STEP 3: Read that block. Only if it is missing (hooks not running), pipe the FULL CronList output (verbatim) to: bash $WRITEBACK audit — it prints the same lines.
         "blocked key=" lines mark entries with AMBIGUOUS live duplicates — NEVER recreate those (it would add a third copy); report them in STEP 7.
-        If it exits 4 (unparseable CronList / blank input), STOP — create nothing, skip to STEP 7 and report the drift to the user instead of a summary.
+        If the block says "auto-audit FAILED" (or audit exits 4: unparseable CronList / blank input), STOP — create nothing, skip to STEP 7 and report the drift to the user instead of a summary.
 STEP 4: If the audit reported orphaned=0, skip to STEP 6. Otherwise first run: touch "$RECONCILING_MARKER"
         (it lets registry crons through the cron-from.sh gate and keeps PostToolUse from capturing them as new reminders). Then for EACH "orphan key=" line (orphan lines ONLY — never blocked lines):
         - Run: bash $WRITEBACK recreate-args --key <key>
@@ -239,9 +272,9 @@ STEP 4: If the audit reported orphaned=0, skip to STEP 6. Otherwise first run: t
         - Capture the 8-hex id from the CronCreate response ("Scheduled recurring job <id>" / "Scheduled one-shot task <id>").
         - Run: bash $WRITEBACK set-alive --key <key> --harness-task-id <id>
         - If one CronCreate fails, CONTINUE with the remaining entries; report failures in STEP 7.
-STEP 5: If STEP 4 ran: call CronList again and pipe it to bash $WRITEBACK audit (same as STEP 3). If it STILL reports orphaned>0, repeat STEP 4 once for exactly the remaining orphan keys, then audit once more.
+STEP 5: If STEP 4 ran: call CronList again and read the new audit block (same as STEP 3). If it STILL reports orphaned>0, repeat STEP 4 once for exactly the remaining orphan keys, then call CronList once more.
 STEP 6: If the latest audit reported unknown>0 AND blocked=0: pipe the latest CronList output to: bash $WRITEBACK adopt-unknown
-        (it adopts only jobs whose full prompt and schedule are recoverable from CronList, and prints "skipped id=… reason=…" for the rest), then run one final CronList → bash $WRITEBACK audit so the persisted audit state is current.
+        (it adopts only jobs whose full prompt and schedule are recoverable from CronList, and prints "skipped id=… reason=…" for the rest), then call CronList one final time so the persisted audit state is current.
         If blocked>0, SKIP adoption entirely — adopting ambiguous live duplicates would cement them as separate reminders.
 STEP 7: Print one line, quoting the LAST audit summary line verbatim:
         [clawcode] Reconcile $PLAN_ID done: <last audit line> recreated=<N> failed=<F>

@@ -321,7 +321,7 @@ Full details: [`docs/doctor.md`](docs/doctor.md)
 
 ### [Cron persistence](#cron-persistence)
 
-Reminders (heartbeat, dreaming, imports, and ad-hoc "remind me in 2h") survive session closes. ClawCode maintains a registry at `memory/crons.json` and reconciles it against the live harness on every SessionStart: anything missing gets recreated, anything live-but-unknown gets adopted. PostToolUse captures ad-hoc `CronCreate`/`CronDelete` automatically — you don't need a special command for "remind me".
+Reminders (heartbeat, dreaming, imports, and ad-hoc "remind me in 2h") survive session closes. ClawCode maintains a registry at `memory/crons.json` and reconciles it against the live harness on every SessionStart: anything missing gets recreated, anything live-but-unknown gets adopted. PostToolUse captures ad-hoc `CronCreate`/`CronDelete` automatically — you don't need a special command for "remind me" — and audits every `CronList` against the registry on its own. A one-shot reminder that comes due while Claude Code is closed never fires (Claude Code does not catch up); ClawCode notices — a UserPromptSubmit hook records which reminders actually fired — and tells you about the missed one at the next session start or heartbeat instead of dropping it silently.
 
 Manage reminders through `/agent:crons` (aliases `/agent:reminders`, `list reminders`, `recordatorios`):
 

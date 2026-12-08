@@ -61,23 +61,21 @@ Parse the user's phrasing and route to the right flow:
 
 ## LIST — show current reminders
 
-1. Retire fired one-shots first so they don't render as falsely missing:
-   ```bash
-   bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" prune-expired
-   ```
-
-2. Call `CronList`. Output is plain text, one line per live job, in one of two shapes depending on the Claude Code version:
+1. Call `CronList`. Output is plain text, one line per live job, in one of two shapes depending on the Claude Code version:
    ```
    <8hex-id> — <cron-expr> (recurring|one-shot) [session-only|durable]: <prompt>
    <8hex-id> — <schedule in words or cron> (recurring|one-shot) [session-only], next run <time>: <prompt cut at ~80 chars>…
    ```
    Empty state is the literal string `No scheduled jobs.`. The newer shape shows a cut prompt and the schedule in words — use the registry (step 4) for the real cron and full prompt; match rows to entries by id.
 
-3. Pipe the FULL CronList output (verbatim, including a literal `No scheduled jobs.`) to the mechanical auditor — it refreshes `lastSeenAlive`, relinks entries that survived under a new task id, and persists `.audit` for doctor/status to read offline:
+2. ClawCode's PostToolUse hook has already done the bookkeeping for that CronList call and put a `[clawcode] CronList auto-audit` block next to its output: it retired one-shots that fired or were missed (`prune-expired`, so they don't render as falsely missing), audited the jobs against the registry by task id with their full prompts (`audit`: refreshes `lastSeenAlive`, relinks entries that survived under a new id, persists `.audit` for doctor/status) and listed missed reminders. **Do not pipe the listing to `writeback.sh audit`** — read the block. Only if the block is missing (hooks not running), do it by hand:
    ```bash
+   bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" prune-expired
    printf '%s\n' "<full CronList output>" | bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" audit
+   bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" missed
    ```
-   Exit 4 = unparseable CronList (neither known shape) or blank input — surface it and render from raw data; don't retry. **LIST never auto-repairs:** if the audit reports `orphaned>0`, render those entries as ⚠️ and suggest `/agent:crons reconcile`; if it prints `blocked key=` lines (ambiguous live duplicates), render those as ⚠️dup and explain: link the right live id with `writeback.sh set-alive --key <key> --harness-task-id <id>` or delete the extras with `CronDelete`.
+
+3. Act on the block. `missed key=<key> due="<when>" late=<how late> prompt="<excerpt>"` lines are one-shots that never fired (their time passed while Claude Code was closed or busy): put each at the top of the answer as ❌ — e.g. `❌ Missed reminder: <what>, was due <due>`, in the user's language — then acknowledge it so it is not reported again: `writeback.sh missed --ack <key>`; don't run a missed reminder's task by yourself, offer to. `auto-audit FAILED` (exit 4: CronList shape not recognized) — surface it and render from raw data; don't retry. **LIST never auto-repairs:** if the audit reports `orphaned>0`, render those entries as ⚠️ and suggest `/agent:crons reconcile`; if it prints `blocked key=` lines (ambiguous live duplicates), render those as ⚠️dup and explain: link the right live id with `writeback.sh set-alive --key <key> --harness-task-id <id>` or delete the extras with `CronDelete`.
 
 4. Read the registry:
    ```bash
@@ -262,14 +260,11 @@ Run the same repair loop as the SessionStart envelope, on demand. These steps ar
    ```bash
    touch "$CLAUDE_PROJECT_DIR/memory/.reconciling"
    ```
-2. Retire fired one-shots so they can't be resurrected:
-   ```bash
-   bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" prune-expired
-   ```
-3. Call `CronList` and pipe its FULL output to `writeback.sh audit`. Exit 4 (format drift / blank input) → STOP, remove the marker, surface the drift.
+2. Call `CronList`. The PostToolUse hook retires fired/missed one-shots first (so they can't be resurrected), audits the result and returns the `[clawcode] CronList auto-audit` block (`orphan key=` / `blocked key=` lines, the `audit:` summary, `missed key=` lines to report as in LIST). If the block is missing, run `writeback.sh prune-expired`, then pipe the FULL CronList output to `writeback.sh audit` yourself.
+3. `auto-audit FAILED` / exit 4 (format drift / blank input) → STOP, remove the marker, surface the drift.
 4. If `orphaned=0`, skip to step 6. Otherwise, for each `orphan key=` line (orphan lines ONLY — `blocked key=` lines have ambiguous live duplicates and must NEVER be recreated): get the exact arguments with `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" recreate-args --key <key>` (one JSON line), call `CronCreate` with its cron/prompt/recurring verbatim (JSON-decoded) and `durable: true`, then `writeback.sh set-alive --key <key> --harness-task-id <new id>`. Continue past individual failures.
-5. `CronList` → `audit` again; if still `orphaned>0`, retry step 4 once for the remaining keys, then audit once more.
-6. If the latest audit reported `unknown>0` AND `blocked=0`: pipe the latest CronList output to `writeback.sh adopt-unknown`, then one final `CronList` → `audit`. If `blocked>0`, skip adoption — adopting ambiguous duplicates would cement them as separate reminders.
+5. `CronList` again (the hook re-audits); if still `orphaned>0`, retry step 4 once for the remaining keys, then `CronList` once more.
+6. If the latest audit reported `unknown>0` AND `blocked=0`: pipe the latest CronList output to `writeback.sh adopt-unknown`, then one final `CronList` (re-audited by the hook). If `blocked>0`, skip adoption — adopting ambiguous duplicates would cement them as separate reminders.
 7. Remove the marker:
    ```bash
    rm -f "$CLAUDE_PROJECT_DIR/memory/.reconciling"
@@ -413,6 +408,14 @@ rm -f "$CLAUDE_PROJECT_DIR/memory/.reconciling"
 If imports failed mid-batch, remove the marker anyway (don't leak it — posttool would skip captures for up to 10 minutes until the stale check kicks in).
 
 ---
+
+## Missed one-shot reminders
+
+A one-shot whose time passes while Claude Code is closed never fires — Claude Code does not catch up missed tasks. The plugin notices: `hooks/cron-fired.sh` (UserPromptSubmit) stamps `firedAt` when a reminder's prompt is actually submitted, and `prune-expired` retires a past-due one-shot without `firedAt` as **missed** instead of dropping it silently. Tracking starts the first time that hook runs (`firedTracking.since`) — after an install or update, once Claude Code has restarted — and one-shots that could have run before then (due less than 3 minutes after it, since one-shots run up to 90 s early) are retired silently. Missed reminders are listed by `writeback.sh missed` (the SessionStart hook prints them in a `=== CLAWCODE MISSED REMINDERS ===` block, the heartbeat checks them too) until you acknowledge telling the user:
+
+1. Tell the user, in their language, on the channel the reminder was meant for when its prompt names one: `Missed reminder: <what>, was due <due>` (`writeback.sh missed --show <key>` prints the full prompt when the excerpt is not enough).
+2. If the reminder asked you to do something (send a message, run a task), do not do it late on your own — say it didn't run and offer to do it now.
+3. `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" missed --ack <key>` for each one you reported.
 
 ## Important notes
 

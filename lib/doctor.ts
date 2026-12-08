@@ -624,6 +624,9 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
     paused?: boolean;
     tombstone?: string | null;
     harnessTaskId?: string | null;
+    missedAt?: string | null;
+    firedAt?: string | null;
+    missedNotifiedAt?: string | null;
   }>;
 
   // Disjoint buckets, counted like the SessionStart envelope: a paused entry
@@ -646,6 +649,20 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
     ...(paused > 0 ? [`${paused} paused`] : []),
     ...(tombstoned > 0 ? [`${tombstoned} tombstoned`] : []),
   ];
+
+  // One-shots that never fired (writeback.sh prune-expired retired them as
+  // missed) and that nobody has acknowledged telling the user about yet
+  // (`writeback.sh missed --ack`). Same 7-day window as `writeback.sh missed`.
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+  const missedUntold = entries.filter((e) => {
+    if (!e.missedAt || e.firedAt || e.missedNotifiedAt) return false;
+    const at = Date.parse(e.missedAt);
+    return !Number.isNaN(at) && now - at < SEVEN_DAYS_MS;
+  });
+  if (missedUntold.length > 0) {
+    const keys = missedUntold.map((e) => e.key ?? "?");
+    parts.push(`${missedUntold.length} missed reminder(s) not yet reported (${keys.slice(0, 5).join(", ")}${keys.length > 5 ? ", …" : ""})`);
+  }
 
   // Last persisted audit (written by `writeback.sh audit` — the mechanical
   // CronList-vs-registry diff). Doctor stays offline: it reports the stored
@@ -739,6 +756,17 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
     }
   } else {
     parts.push("not yet audited (runs on reconcile/heartbeat/list)");
+  }
+
+  if (missedUntold.length > 0) {
+    return {
+      id: "cron-registry",
+      label: "Cron registry",
+      status: "warn",
+      message: parts.join(" · "),
+      hint:
+        "one-shot reminders whose time passed while Claude Code was closed or busy; they were not sent. The next session start and the heartbeat tell the user — or list them with: bash skills/crons/writeback.sh missed",
+    };
   }
 
   if (staleTombstones > 0) {
