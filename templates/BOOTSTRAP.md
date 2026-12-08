@@ -102,7 +102,17 @@ If they pick a channel, run the `/agent:messaging` skill — it guides them thro
 
 If they pick *Skip for now*, move on — they can always run `/agent:messaging` later.
 
-## 9. Finish up
+## 9. Browser and Mac control (optional, macOS only)
+
+Only on macOS: run `uname -s`; if it doesn't print `Darwin`, skip this step without mentioning it.
+
+Use `AskUserQuestion` with options:
+- *Set it up now* — runs `/agent:computer setup`, which explains the two ways (integrated: Claude in Chrome + built-in computer use, approvals given in person; separate: the agent's own Chrome + a private Peekaboo, no approvals, with clear risks) and lets them pick one or both
+- *Later* — they can run `/agent:computer setup` anytime
+
+If they pick *Set it up now*, follow the `/agent:computer` skill's setup flow, then come back here. Its "Run `/mcp`" reminder is covered by the one at the end of this ritual.
+
+## 10. Finish up
 
 After all of the above:
 

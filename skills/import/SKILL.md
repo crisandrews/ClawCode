@@ -118,7 +118,7 @@ Import an existing agent from an OpenClaw installation into this directory, then
 
 6. **Adapt AGENTS.md** for Claude Code:
    After copying, remove or comment out sections referencing OpenClaw-specific tools:
-   - `sessions_spawn`, `message tool`, `browser tool`
+   - `sessions_spawn`, `message tool`, `browser tool` (browser and Mac control are set up again in Step F2)
    - `gateway`, `cron tool` (native OpenClaw cron), OpenClaw CLI commands
    - `HEARTBEAT_OK`, `NO_REPLY`, `ANNOUNCE_SKIP`, `SILENT_REPLY_TOKEN`
    
@@ -548,6 +548,24 @@ AskUserQuestion(
 
 If the user already has a messaging plugin installed (from a previous agent), offer to add its log directory to `memory.extraPaths` so past conversations become searchable. This is the **correct lane** for channel history *when the extraPath's logical path contains a known channel marker* (for WhatsApp, e.g. `claude-whatsapp` or `whatsapp`, per `deriveChannelHint`): those paths get `channel` provenance and ARE honored by scope filtering — unlike chat summaries copied into `memory/*.md`, which the Step 5a guard flags because they would be mislabeled `local`.
 
+### Step F2 — Browser and Mac control (optional, macOS only)
+
+Only on macOS: run `uname -s`; if it doesn't print `Darwin`, skip this step and report `Computer: n/a`.
+
+OpenClaw agents usually drove their own browser and Mac apps. Offer the equivalent (one question, wait for the answer):
+
+```
+AskUserQuestion(
+  question: "Set up browser and Mac control for this agent?",
+  options: [
+    { label: "Set it up now", description: "Runs /agent:computer setup: integrated (Claude in Chrome + computer use, approvals in person), separate (own Chrome + Playwright and a private Peekaboo, the OpenClaw-style setup, no approvals), or both." },
+    { label: "Later", description: "Run /agent:computer setup anytime." }
+  ]
+)
+```
+
+If "Set it up now", follow the `/agent:computer` setup flow, then continue with Step G. If Step C skipped skills because they matched `peekaboo`, add one line: once the separate setup is in place they can be adapted to call the private binary by full path (`~/.clawcode/peekaboo/node_modules/.bin/peekaboo`) and installed with `/agent:skill install <path>`; their backlog entries stay in `IMPORT_BACKLOG.md`.
+
 ### Step G — Path sanity check
 
 After everything is copied and written, scan Claude Code's config files for
@@ -614,6 +632,7 @@ Backlog:  IMPORT_BACKLOG.md written (<Sr + Cr> items pending review)  [or: "empt
 Memory:   Import event logged to memory/<YYYY-MM-DD>.md
 Memory guard: <Q> quarantined, <S> skipped, <K> kept-as-local, <W> MEMORY.md warn-only (or "none flagged")
 Messaging: <not yet | <platform> | skipped>
+Computer:  <integrated | separate | both | later | n/a (not macOS)>
 
 Per-item details scrolled above. For any ⚠️ or ❌, read the reason and decide
 if you want to port it manually. Later, ask me "let's revisit the backlog" and
@@ -665,4 +684,4 @@ Never the content. Mixed personal+channel logs need manual split/curation.>
 - **Per-item "why" messages are mandatory for skipped items** — saying "14 skills were RED" is not useful. Saying "fix-api-keys skipped because it depends on `gateway config.patch` (OpenClaw gateway, no Claude Code equivalent)" is useful.
 - **The backlog is not optional** — every skipped item must end up in `IMPORT_BACKLOG.md` AND in the memory entry at `memory/<date>.md`. That's how the user can later ask "retomemos los crons que no se importaron" and the agent can find the context.
 - **The channel-content guard (Step 5a) is mandatory** — OpenClaw daily logs that summarize WhatsApp/Telegram must be flagged before landing in `memory/*.md`; otherwise they're classified `local` and bypass scope filtering until manually moved or curated. Flag, ask, quarantine/skip/keep per the user's choice, and record in the backlog.
-- If the user is in a hurry, they can skip steps C, D, F and run `/agent:crons`, `/agent:messaging` later — but Step E (backlog + memory) should still run if Steps C or D ran at all.
+- If the user is in a hurry, they can skip steps C, D, F, F2 and run `/agent:crons`, `/agent:messaging`, `/agent:computer setup` later — but Step E (backlog + memory) should still run if Steps C or D ran at all.
