@@ -42,7 +42,7 @@ Agent's Chrome: ✅ 127.0.0.1:19222
 ```
 
 - Client missing: Doorman isn't installed. Offer `/agent:doorman setup`.
-- `sites` fails with 401: the token copy is missing or stale. The owner reruns Doorman's installer from their account.
+- `sites` fails with `ENOENT` on the token file, or answers 401: the token copy is missing or stale. The owner reruns Doorman's installer from their account.
 - Agent's Chrome down: sign-ins still work but the handover fails. Point to `/agent:computer status`.
 
 ## `/agent:doorman setup`
@@ -63,7 +63,7 @@ To update later: `git pull`, `npm ci && npm run build` and the installer again (
 1. **Check the site:** `DOORMAN sites`. If it isn't registered, tell the owner it has to be added to Doorman's configuration; they edit it and rerun the installer.
 2. **Ask:** `DOORMAN request <site> --reason "<why, in a few words>"`. Keep stdout and stderr apart: the JSON is on stdout and the reminders are on stderr. Don't merge them with `2>&1`.
 3. **With `approval_url`:** send it to the owner, and only to the owner: as a reply in the owner's own chat on the channel they're using, or in the terminal. Never in a group, never to anyone else, never into memory, notes or logs. It expires within minutes (`expires_at`), so send it at once and say what it's for.
-4. **With `auto: true`** (a remembered login): the client waits for the result. Tell the owner in one line every time an automatic sign-in happens. If it prints `otp_url`, the site wants an SMS code: send that link to the owner the same way. If the output has `fallback_from`, the automatic attempt failed and Doorman opened a new request: send its `approval_url`.
+4. **With `auto: true`** (a remembered login): the client waits for the result. Tell the owner in one line every time an automatic sign-in happens. If it prints `otp_url`, the site wants an SMS code: send that link to the owner the same way. If the output has `fallback_from`, the automatic attempt failed and the client already asked again with approval: send the new `approval_url`.
 5. **Wait:** run `DOORMAN status <request_id>` every few seconds until the request ends:
    - `delivered`: the session is in the agent's Chrome. Open `landing_url` there and continue.
    - `completed`: a registered action ran. Use its result.

@@ -60,7 +60,7 @@ To update, `git pull`, build and run the installer again. It keeps your remember
 | Symptom | Cause and fix |
 | --- | --- |
 | `site_not_registered` | Add the site to Doorman's configuration and rerun the installer |
-| 401 from the client | The token copy is missing or stale: rerun Doorman's installer from your account |
+| The client fails with `ENOENT` on the token, or gets 401 | The token copy is missing or stale: rerun Doorman's installer from your account |
 | The sign-in works but the handover fails | The agent's Chrome is down: `/agent:computer status` |
 | `request_in_progress` | One request per site at a time: wait, or cancel the old one |
 | `blocked` | Doorman found the password somewhere it shouldn't be and stopped. Nothing was handed over |
