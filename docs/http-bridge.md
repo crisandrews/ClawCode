@@ -36,7 +36,7 @@ Then `/mcp` to reload. Confirm with `/agent:doctor` — the `HTTP bridge` check 
 | `http.enabled` | `false` | Master switch |
 | `http.port` | `18790` | TCP port |
 | `http.host` | `"127.0.0.1"` | Bind address. Localhost only by default. Change only if you understand the implications. |
-| `http.token` | `""` | Bearer token. Empty = no auth (fine for localhost). Set to a long random string if exposing via tunnel. |
+| `http.token` | `""` | Bearer token. Empty = no auth (fine for localhost). Set to a long random string if exposing via tunnel. `agent_config get` shows it masked (`[redacted · N chars]`). |
 
 ## Endpoints
 

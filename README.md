@@ -378,7 +378,7 @@ agent_config(action='get')
 agent_config(action='set', key='memory.backend', value='qmd')
 ```
 
-Non-critical settings apply live. Critical settings need `/mcp` — the agent tells you which. Live setup additionally requires a new Claude process when its channel flags or launch environment change; use `/agent:live status` for its exact state and restart requirements.
+`get` masks secret-like values (`http.token`, keys, passwords, credentials in URLs) so they never reach the transcript; the file keeps the real values. Non-critical settings apply live. Critical settings need `/mcp` — the agent tells you which. Live setup additionally requires a new Claude process when its channel flags or launch environment change; use `/agent:live status` for its exact state and restart requirements.
 
 Full details: [`docs/config-reload.md`](docs/config-reload.md)
 
