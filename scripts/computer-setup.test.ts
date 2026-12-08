@@ -153,7 +153,8 @@ interface Fixture {
   state: string;
   chrome: string;
   stubBin: string;
-  run: (args: string[], env?: Record<string, string>) => { status: number | null; out: string };
+  /** Runs computer.sh for `ws` (default: this fixture's workspace). */
+  run: (args: string[], env?: Record<string, string>, ws?: string) => { status: number | null; out: string };
   calls: () => string[];
   paths: () => Record<string, string>;
 }
@@ -188,11 +189,11 @@ function fixture(t: any, name = "My Agent"): Fixture {
     const which = spawnSync("bash", ["-c", `command -v ${tool}`], { env: baseEnv, encoding: "utf8" }).stdout.trim();
     assert.equal(which, path.join(stubBin, tool), `${tool} must be stubbed`);
   }
-  const run = (args: string[], env: Record<string, string> = {}) => {
-    const r = spawnSync("bash", [SCRIPT, ...args, "--workspace", workspace], {
+  const run = (args: string[], env: Record<string, string> = {}, ws = workspace) => {
+    const r = spawnSync("bash", [SCRIPT, ...args, "--workspace", ws], {
       env: { ...baseEnv, ...env },
       encoding: "utf8",
-      cwd: workspace,
+      cwd: ws,
     });
     return { status: r.status, out: `${r.stdout}${r.stderr}` };
   };
@@ -264,6 +265,13 @@ test("paths and pinned versions mirror lib/computer.ts (one naming convention)",
     assert.match(r.stdout, new RegExp(`^slug=${slugifyWorkspace(dir)}$`, "m"), name);
   }
   assert.equal(f.run(["paths", "--slug", "Bad Slug"]).status, 2);
+  // ~/.clawcode/browser/tools is the shared playwright-core, never a profile.
+  const toolsWs = path.join(f.root, "tools");
+  fs.mkdirSync(toolsWs);
+  assert.match(f.run(["paths"], {}, toolsWs).out, /^slug=tools-agent$/m);
+  assert.equal(computerPaths(toolsWs, { home: f.home }).slug, "tools-agent");
+  assert.equal(computerPaths(toolsWs, { home: f.home, slug: "tools" }).slug, "tools-agent");
+  assert.equal(f.run(["paths", "--slug", "tools"]).status, 2);
   assert.equal(f.run(["browser-install", "--port", "80"]).status, 2);
   assert.equal(f.run(["frobnicate"]).status, 2);
 });
@@ -606,6 +614,58 @@ test("disable unloads the job and removes only our MCP entry, keeping the profil
   assert.equal(fs.readFileSync(path.join(f.state, "mcp", "playwright"), "utf8"), foreign);
   assert.equal(fs.existsSync(p.profile), false);
   assert.equal(fs.existsSync(p.owner_file), false);
+});
+
+test("later commands reuse the slug and MCP name setup saved; disable never touches another agent's slug", async (t) => {
+  const f = fixture(t);
+  // Another agent, in a workspace folder with the same name, owns the default slug.
+  const other = path.join(f.root, "elsewhere", "My Agent");
+  fs.mkdirSync(other, { recursive: true });
+  const portA = await freePort();
+  assert.equal(f.run(["browser-install", "--chrome", f.chrome, "--port", String(portA)], {}, other).status, 0);
+  const a = f.paths();
+  fs.writeFileSync(path.join(a.profile, "Cookies"), "the other agent's logins");
+  const loadedA = path.join(f.state, "launchd", "com.clawcode.chrome-my-agent.loaded");
+  assert.ok(fs.existsSync(loadedA));
+
+  // This agent's setup: the default slug is taken (exit 3), so it picks another
+  // slug and MCP name, and records them.
+  assert.equal(f.run(["browser-install", "--chrome", f.chrome, "--port", String(portA)]).status, 3);
+  const names = ["--slug", "my-agent-2", "--mcp-name", "browser-my-agent-2"];
+  const portB = await freePort();
+  assert.equal(f.run(["browser-install", "--chrome", f.chrome, "--port", String(portB), ...names]).status, 0);
+  assert.equal(f.run(["mcp-register", "--no-prefetch", ...names]).status, 0);
+  const rec = f.run(["record", "--mode", "separate", "--no-peekaboo", ...names]);
+  assert.equal(rec.status, 0, rec.out);
+  fs.writeFileSync(path.join(f.workspace, "agent-config.json"), JSON.stringify({ computer: JSON.parse(rec.out) }, null, 2));
+
+  // Later commands without flags use the saved names, not the defaults.
+  const b = f.paths();
+  assert.equal(b.slug, "my-agent-2");
+  assert.equal(b.mcp_name, "browser-my-agent-2");
+  assert.doesNotMatch(f.run(["status", "--no-mcp"]).out, /belongs to another agent workspace/);
+  const d = f.run(["disable", "--delete-profile"]);
+  assert.equal(d.status, 0, d.out);
+  assert.ok(f.calls().some((c) => c.endsWith("/com.clawcode.chrome-my-agent-2")));
+  assert.ok(!f.calls().some((c) => c.startsWith("launchctl bootout") && c.endsWith("/com.clawcode.chrome-my-agent")));
+  assert.equal(fs.existsSync(path.join(f.state, "mcp", "browser-my-agent-2")), false);
+  assert.equal(fs.existsSync(b.profile), false);
+  // The other agent's Chrome, plist and logins are untouched.
+  assert.ok(fs.existsSync(loadedA));
+  assert.ok(fs.existsSync(a.plist));
+  assert.equal(fs.readFileSync(path.join(a.profile, "Cookies"), "utf8"), "the other agent's logins");
+
+  // Without the record, the default slug is the other agent's: status says so
+  // and disable refuses before changing anything.
+  fs.rmSync(path.join(f.workspace, "agent-config.json"));
+  assert.match(f.run(["status", "--no-mcp"]).out, /belongs to another agent workspace/);
+  const mark = f.calls().length;
+  const refused = f.run(["disable", "--delete-profile"]);
+  assert.equal(refused.status, 3, refused.out);
+  assert.match(refused.out, /already belongs to another agent workspace/);
+  assert.ok(!f.calls().slice(mark).some((c) => c.startsWith("launchctl bootout")));
+  assert.ok(fs.existsSync(loadedA));
+  assert.equal(fs.readFileSync(path.join(a.profile, "Cookies"), "utf8"), "the other agent's logins");
 });
 
 test("record prints the agent_config value and non-macOS hosts are refused for side effects", (t) => {

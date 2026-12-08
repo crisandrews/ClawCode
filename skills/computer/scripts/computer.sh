@@ -37,11 +37,13 @@
 #
 # Options:
 #   --workspace <dir>   agent workspace (default: $CLAUDE_PROJECT_DIR, else $PWD)
-#   --slug <slug>       agent slug (default: workspace folder name, lowercased)
+#   --slug <slug>       agent slug (default: the one saved in agent-config.json
+#                       "computer", else the workspace folder name, lowercased;
+#                       "tools" is reserved for the shared tools directory)
 #   --port <n>          preferred CDP port (default 19222; next free one if busy)
 #   --chrome <path>     Chrome executable (default: Google Chrome in /Applications
 #                       or ~/Applications, or the one in this agent's plist)
-#   --mcp-name <name>   MCP server name (default: playwright)
+#   --mcp-name <name>   MCP server name (default: the saved one, else playwright)
 #   --mode <m>          integrated | separate | both | off   (agents-block, record)
 #   --no-browser        separate setup without the browser part (agents-block, record)
 #   --no-peekaboo       separate setup without the Mac part (agents-block, record)
@@ -104,6 +106,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # --- arguments ----------------------------------------------------------------
 OPT_WORKSPACE="" OPT_SLUG="" OPT_PORT="" OPT_CHROME="" OPT_MCP_NAME="" OPT_MODE=""
+TAB=$'\t'
 OPT_URL="" OPT_DEST="" ACTION=""
 F_NO_BROWSER=0 F_NO_PEEKABOO=0 F_BROWSER_ONLY=0 F_PEEKABOO_ONLY=0 F_NO_MCP=0
 F_NO_PREFETCH=0 F_REPLACE=0 F_DELETE_PROFILE=0 F_KEEP_MCP=0 F_REMOVE_PEEKABOO=0
@@ -163,22 +166,48 @@ parse_args() {
 }
 
 # --- context ------------------------------------------------------------------
+# "tools" is reserved: ~/.clawcode/browser/tools holds the playwright-core
+# shared by every agent, so it can never be an agent's profile directory
+# (disable --delete-profile would delete it). Mirrored in lib/computer.ts.
 derive_slug() {
   local base
   base="$(basename "$1")"
   base="$(printf '%s' "$base" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
   [ -n "$base" ] || base="agent"
+  [ "$base" != "tools" ] || base="tools-agent"
   printf '%s' "$base"
 }
-valid_slug() { printf '%s' "$1" | LC_ALL=C grep -Eq '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'; }
+valid_slug() { [ "$1" != "tools" ] && printf '%s' "$1" | LC_ALL=C grep -Eq '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'; }
+
+# The slug and MCP name recorded in <workspace>/agent-config.json "computer",
+# as "<slug><TAB><mcpName>" (either may be empty). Setup can end with other
+# names than the defaults (the default slug belonged to another workspace, or
+# a "playwright" server already existed), and every later command must reuse
+# them: the defaults would aim status, setup reruns and disable at another
+# agent's Chrome, profile or MCP server.
+saved_names() {
+  local cfg="$WORKSPACE/agent-config.json"
+  [ -f "$cfg" ] && have node || return 0
+  node -e '
+    let c = {};
+    try { c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).computer || {}; } catch {}
+    const str = (v) => (typeof v === "string" ? v.replace(/[\t\n]/g, "") : "");
+    process.stdout.write(str(c.slug) + "\t" + str((c.browser || {}).mcpName));
+  ' "$cfg" 2>/dev/null || true
+}
 
 resolve_context() {
   WORKSPACE="${OPT_WORKSPACE:-${CLAUDE_PROJECT_DIR:-$PWD}}"
   [ -d "$WORKSPACE" ] || fail_args "workspace not found: $WORKSPACE"
   WORKSPACE_PHYS="$(cd "$WORKSPACE" && pwd -P)"
-  SLUG="${OPT_SLUG:-$(derive_slug "$WORKSPACE")}"
-  valid_slug "$SLUG" || fail_args "invalid slug '$SLUG' (a-z, 0-9 and '-', max 64; pass --slug)"
-  MCP_NAME="${OPT_MCP_NAME:-$DEFAULT_MCP_NAME}"
+  local saved="" saved_slug="" saved_mcp=""
+  if [ -z "$OPT_SLUG" ] || [ -z "$OPT_MCP_NAME" ]; then
+    saved="$(saved_names)"
+    case "$saved" in *"$TAB"*) saved_slug="${saved%%"$TAB"*}"; saved_mcp="${saved#*"$TAB"}" ;; esac
+  fi
+  SLUG="${OPT_SLUG:-${saved_slug:-$(derive_slug "$WORKSPACE")}}"
+  valid_slug "$SLUG" || fail_args "invalid slug '$SLUG' (a-z, 0-9 and '-', max 64, not 'tools'; pass --slug)"
+  MCP_NAME="${OPT_MCP_NAME:-${saved_mcp:-$DEFAULT_MCP_NAME}}"
   printf '%s' "$MCP_NAME" | LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{1,64}$' || fail_args "invalid --mcp-name"
 
   CLAWCODE_HOME="${CLAWCODE_HOME:-$HOME/.clawcode}"
@@ -880,6 +909,11 @@ cmd_status() {
     cfgmode="$(jq -r '.computer.mode // empty' "$WORKSPACE/agent-config.json" 2>/dev/null)"
   fi
   info "mode: ${cfgmode:-not recorded} (agent-config.json computer.mode)"
+  local owner=""
+  [ -f "$OWNER_FILE" ] && owner="$(head -n 1 "$OWNER_FILE" 2>/dev/null)"
+  if [ -n "$owner" ] && [ "$owner" != "$WORKSPACE_PHYS" ] && [ -d "$owner" ]; then
+    warn "slug '$SLUG' belongs to another agent workspace ($owner): the browser below is that agent's; pass this agent's --slug"
+  fi
   if ! is_darwin; then info "platform: $(uname -s 2>/dev/null) (the separate setup is macOS-only)"; printf 'status: ok\n'; return 0; fi
   if [ "$F_PEEKABOO_ONLY" -eq 0 ]; then
     if [ -f "$PLIST" ]; then
@@ -943,6 +977,7 @@ cmd_status() {
 
 cmd_disable() {
   require_darwin
+  check_owner   # never stop, unregister or delete what belongs to another agent's slug
   if job_loaded; then
     launchctl bootout "$GUI_DOMAIN/$LABEL" >/dev/null 2>&1 || true
     wait_unloaded 15 || die 1 "launchctl bootout $LABEL did not finish"

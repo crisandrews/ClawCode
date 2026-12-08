@@ -82,7 +82,7 @@ Keep PARTS flags for the later commands: browser only → `--no-peekaboo`; Mac a
 **3.3 Browser** (unless Mac apps only), in order:
 
 1. `bash "$C" browser-install` — writes and loads `~/Library/LaunchAgents/com.clawcode.chrome-<slug>.plist` (port 19222, or the next free one), waits for CDP. A new Chrome window with its own Dock icon appears.
-   - Exit 3 (the slug belongs to another agent workspace): ask for a different slug (suggest `<slug>-2`), then rerun with `--slug <new>` and pass the same `--slug` to every later command.
+   - Exit 3 (the slug belongs to another agent workspace): ask for a different slug (suggest `<slug>-2`), then rerun with `--slug <new>` and pass the same `--slug` to every later command of this setup. Once `record` has stored it, status, disable and later setups read it from `agent-config.json` on their own.
 2. `bash "$C" tools-install` — playwright-core 1.63.0 in `~/.clawcode/browser/tools` plus the `cdp-smoke.mjs` template.
 3. `bash "$C" mcp-register` — registers `playwright` (pinned `@playwright/mcp@0.0.86 --cdp-endpoint http://127.0.0.1:<port>`) with `--scope local` for this workspace. Its "Connected" status means the MCP process starts; it attaches to Chrome on first use.
    - Exit 3 (another server already uses the name): ask
@@ -97,7 +97,7 @@ Keep PARTS flags for the later commands: browser only → `--no-peekaboo`; Mac a
      )
      ```
 
-     For the first option rerun with `--mcp-name browser-<slug>` and pass it to `agents-block` and `record` too. For "Skip the MCP", pass `--no-mcp` to `agents-block` and `record` instead.
+     For the first option rerun with `--mcp-name browser-<slug>` and pass it to `agents-block` and `record` too (later commands read it from the record). For "Skip the MCP", pass `--no-mcp` to `agents-block` and `record` instead.
 
 **3.4 Mac apps** (unless Browser only):
 

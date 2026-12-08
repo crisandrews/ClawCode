@@ -61,13 +61,16 @@ export interface ComputerPaths {
 }
 
 const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+/** `~/.clawcode/browser/tools` holds the shared playwright-core: never a profile. */
+const RESERVED_SLUG = "tools";
 
 export function isValidComputerSlug(slug: string): boolean {
-  return SLUG_RE.test(slug);
+  return slug !== RESERVED_SLUG && SLUG_RE.test(slug);
 }
 
 export function computerSlug(workspace: string): string {
-  return slugifyWorkspace(workspace);
+  const slug = slugifyWorkspace(workspace);
+  return slug === RESERVED_SLUG ? `${slug}-agent` : slug;
 }
 
 export function computerPaths(

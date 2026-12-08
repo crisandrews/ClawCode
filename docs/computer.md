@@ -91,7 +91,7 @@ A Peekaboo already on PATH (for example a Homebrew install used by another tool)
 
 ## Multiple agents on one Mac
 
-Each agent gets its own slug (the workspace folder name, lowercased), label, profile and port. Ports start at 19222 and skip ports in use or reserved by another agent's plist. The playwright-core tools and the private Peekaboo are shared by all agents of the same macOS user.
+Each agent gets its own slug (the workspace folder name, lowercased; a folder named `tools` gets `tools-agent`, because `~/.clawcode/browser/tools` is shared), label, profile and port. A second workspace with the same folder name gets exit 3 from `browser-install` and picks another `--slug`. The slug and MCP name are stored in `agent-config.json` → `computer`, and every later helper command uses them unless told otherwise; `disable` also refuses a slug whose `.owner` file names another existing workspace, so it can never stop another agent's Chrome or delete its profile. Ports start at 19222 and skip ports in use or reserved by another agent's plist. The playwright-core tools and the private Peekaboo are shared by all agents of the same macOS user.
 
 ## Status, doctor and disable
 
