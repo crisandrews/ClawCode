@@ -430,65 +430,103 @@ fi
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+/**
+ * Run `fn` with HOME pointed at a fresh temp dir, then restore HOME and
+ * delete the dir. generateHealScript() bakes its cooldown state file
+ * (~/.clawcode/service/<slug>.heal-state) and its log
+ * (~/.clawcode/logs/<slug>-heal.log) from os.homedir() when it renders the
+ * script, and the script creates both directories before it even looks at
+ * the service log. Run against the real HOME, every `npm test` deleted and
+ * rewrote the user's cooldown state and appended a fake trip to their heal
+ * log.
+ */
+function withTempHome<T>(label: string, fn: (home: string) => T): T {
+  const previous = process.env.HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), `clawcode-smoke-home-${label}-`));
+  process.env.HOME = home;
+  try {
+    assert(os.homedir() === home, "os.homedir() ignored the temporary HOME");
+    return fn(home);
+  } finally {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
 check("heal script drops flag + invokes restart on synthetic log spam", () => {
-  // The heal script's cooldown state file lives at ~/.clawcode/service/<slug>.heal-state
-  // (shared across runs by design, it's a real restart cooldown). Purge
-  // it before exercising the trip path so a prior run's state doesn't
-  // put us inside cooldown.
-  const stateFile = path.join(os.homedir(), ".clawcode", "service", `${slug}.heal-state`);
-  try { fs.unlinkSync(stateFile); } catch {}
+  // The cooldown state file is shared across runs by design (it is a real
+  // restart cooldown). A throwaway HOME means no prior run can put us inside
+  // the cooldown, and the user's own state file and heal log stay untouched.
+  withTempHome("heal-trip", (home) => {
+    const stateFile = path.join(home, ".clawcode", "service", `${slug}.heal-state`);
+    const healLog = path.join(home, ".clawcode", "logs", `${slug}-heal.log`);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clawcode-smoke-heal-"));
-  const logPath = path.join(tmpDir, "svc.log");
-  const flagPath = path.join(tmpDir, "flag");
-  const healPath = path.join(tmpDir, "heal.sh");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clawcode-smoke-heal-"));
+    const logPath = path.join(tmpDir, "svc.log");
+    const flagPath = path.join(tmpDir, "flag");
+    const healPath = path.join(tmpDir, "heal.sh");
 
-  const heal = generateHealScript({
-    serviceLabel: "clawcode-my-agent",
-    logPath,
-    forceFreshFlagPath: flagPath,
-    platform: "linux",
-    slug,
+    const heal = generateHealScript({
+      serviceLabel: "clawcode-my-agent",
+      logPath,
+      forceFreshFlagPath: flagPath,
+      platform: "linux",
+      slug,
+    });
+    assert(heal.includes(stateFile), "heal state file is not under the test HOME");
+    assert(heal.includes(healLog), "heal log is not under the test HOME");
+    // Swap out the real systemctl with a no-op so we can exercise the code
+    // path without actually touching the host's services.
+    const patched = heal.replace(
+      "systemctl --user restart clawcode-my-agent",
+      "echo RESTART_CALLED"
+    );
+    fs.writeFileSync(healPath, patched, { mode: 0o755 });
+
+    const spam = Array.from({ length: 20 }, () => "Error: Input must be provided either").join("\n");
+    fs.writeFileSync(logPath, spam);
+
+    const run = spawnSync("bash", [healPath], { encoding: "utf-8" });
+    assert(run.status === 1, `heal should exit 1 on trip; got ${run.status}. stderr: ${run.stderr}`);
+    assert(fs.existsSync(flagPath), "heal did not drop force-fresh flag");
+    assert(fs.existsSync(stateFile), "heal did not record its cooldown state");
+    assert(
+      fs.existsSync(healLog) && fs.readFileSync(healLog, "utf-8").includes("RESTART_CALLED"),
+      "heal did not log the restart"
+    );
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
-  // Swap out the real systemctl with a no-op so we can exercise the code
-  // path without actually touching the host's services.
-  const patched = heal.replace(
-    "systemctl --user restart clawcode-my-agent",
-    "echo RESTART_CALLED"
-  );
-  fs.writeFileSync(healPath, patched, { mode: 0o755 });
-
-  const spam = Array.from({ length: 20 }, () => "Error: Input must be provided either").join("\n");
-  fs.writeFileSync(logPath, spam);
-
-  const run = spawnSync("bash", [healPath], { encoding: "utf-8" });
-  assert(run.status === 1, `heal should exit 1 on trip; got ${run.status}. stderr: ${run.stderr}`);
-  assert(fs.existsSync(flagPath), "heal did not drop force-fresh flag");
-
-  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 check("heal script is quiet when log is clean", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clawcode-smoke-heal-clean-"));
-  const logPath = path.join(tmpDir, "svc.log");
-  const flagPath = path.join(tmpDir, "flag");
-  const healPath = path.join(tmpDir, "heal.sh");
+  withTempHome("heal-clean", (home) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clawcode-smoke-heal-clean-"));
+    const logPath = path.join(tmpDir, "svc.log");
+    const flagPath = path.join(tmpDir, "flag");
+    const healPath = path.join(tmpDir, "heal.sh");
 
-  fs.writeFileSync(healPath, generateHealScript({
-    serviceLabel: "clawcode-my-agent",
-    logPath,
-    forceFreshFlagPath: flagPath,
-    platform: "linux",
-    slug,
-  }), { mode: 0o755 });
+    fs.writeFileSync(healPath, generateHealScript({
+      serviceLabel: "clawcode-my-agent",
+      logPath,
+      forceFreshFlagPath: flagPath,
+      platform: "linux",
+      slug,
+    }), { mode: 0o755 });
 
-  fs.writeFileSync(logPath, "all good\nnothing to see here\n");
+    fs.writeFileSync(logPath, "all good\nnothing to see here\n");
 
-  const run = spawnSync("bash", [healPath], { encoding: "utf-8" });
-  assert(run.status === 0, `healthy log should exit 0; got ${run.status}`);
-  assert(!fs.existsSync(flagPath), "heal dropped flag on healthy log");
+    const run = spawnSync("bash", [healPath], { encoding: "utf-8" });
+    assert(run.status === 0, `healthy log should exit 0; got ${run.status}`);
+    assert(!fs.existsSync(flagPath), "heal dropped flag on healthy log");
+    assert(
+      !fs.existsSync(path.join(home, ".clawcode", "service", `${slug}.heal-state`)),
+      "heal wrote cooldown state on healthy log"
+    );
 
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });
 
 // ---------------------------------------------------------------------------
