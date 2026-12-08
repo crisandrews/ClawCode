@@ -484,6 +484,18 @@ export function checkDreaming(workspace: string): DiagnosticCheck {
   };
 }
 
+/** Compact human age: 45s, 12m, 5h, 3d. */
+export function formatAge(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return "?";
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+}
+
 export function checkCronRegistry(workspace: string): DiagnosticCheck {
   const registryPath = path.join(workspace, "memory", "crons.json");
 
@@ -512,6 +524,7 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
       orphanKeys?: string[];
       blockedKeys?: string[];
     };
+    auditFailure?: { at?: string; reason?: string };
   };
   try {
     parsed = JSON.parse(fs.readFileSync(registryPath, "utf-8"));
@@ -563,12 +576,41 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
 
   // Last persisted audit (written by `writeback.sh audit` — the mechanical
   // CronList-vs-registry diff). Doctor stays offline: it reports the stored
-  // result, it does not call CronList itself. Orphaned commitments are the
-  // issue-#32 failure mode (registry says alive, harness fires nothing), so
-  // they warn regardless of how old the audit is — staleness is part of the
-  // message, not an excuse.
+  // result, it does not call CronList itself. The stored result is only as
+  // current as its timestamp, so its age is always shown; orphans in an old
+  // audit are reported as "as of <date>" instead of "not firing", and a
+  // newer failed attempt (CronList format drift / blank input) is reported
+  // as such — the stored numbers predate it and may no longer be true.
   const audit = parsed.audit;
+  const auditAtMs = typeof audit?.at === "string" ? Date.parse(audit.at) : NaN;
   const auditAt = typeof audit?.at === "string" ? audit.at.slice(0, 16) : null;
+  const auditAge = Number.isNaN(auditAtMs) ? null : now - auditAtMs;
+  const failure = parsed.auditFailure;
+  const failureAtMs = typeof failure?.at === "string" ? Date.parse(failure.at) : NaN;
+  const failedSinceAudit =
+    !Number.isNaN(failureAtMs) && (Number.isNaN(auditAtMs) || failureAtMs > auditAtMs);
+  const STALE_AUDIT_MS = 24 * 60 * 60 * 1000;
+  const auditStale = auditAge !== null && auditAge > STALE_AUDIT_MS;
+  const auditLabel = auditAt ? `last audit ${auditAt} (${formatAge(auditAge)} ago)` : "never audited";
+
+  if (failedSinceAudit) {
+    const stored =
+      audit && auditAt
+        ? `stored result ${audit.alive ?? "?"}/${audit.expected ?? "?"} alive` +
+          (typeof audit.orphaned === "number" && audit.orphaned > 0 ? `, ${audit.orphaned} orphaned` : "") +
+          ` is from ${auditAt} (${formatAge(auditAge)} ago) and may be stale`
+        : "no successful audit stored";
+    return {
+      id: "cron-registry",
+      label: "Cron registry",
+      status: "warn",
+      message: `${parts.join(" · ")} — audit FAILING since ${String(failure?.at).slice(0, 16)} (${formatAge(now - failureAtMs)} ago): ${failure?.reason ?? "unknown reason"}; ${stored}`,
+      hint:
+        "CronList output could not be checked, so self-healing of expired reminders is paused. Run /agent:crons list to retry; " +
+        "if it still exits 4, update ClawCode and report the unrecognized CronList line",
+    };
+  }
+
   const orphaned = typeof audit?.orphaned === "number" ? audit.orphaned : 0;
   const blocked = typeof audit?.blocked === "number" ? audit.blocked : 0;
   if (audit && (orphaned > 0 || blocked > 0)) {
@@ -578,7 +620,11 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
         : "";
     const problems = [
       ...(orphaned > 0
-        ? [`${orphaned} ORPHANED (${fmtKeys(audit.orphanKeys)}) — not firing`]
+        ? [
+            auditStale
+              ? `${orphaned} orphaned as of that audit (${fmtKeys(audit.orphanKeys)}) — re-check, may be outdated`
+              : `${orphaned} ORPHANED (${fmtKeys(audit.orphanKeys)}) — not firing`,
+          ]
         : []),
       ...(blocked > 0
         ? [
@@ -590,7 +636,7 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
       id: "cron-registry",
       label: "Cron registry",
       status: "warn",
-      message: `${parts.join(" · ")} — last audit ${auditAt ?? "?"}: ${problems.join(" · ")}`,
+      message: `${parts.join(" · ")} — ${auditLabel}: ${problems.join(" · ")}`,
       hint:
         orphaned > 0
           ? "run /agent:crons reconcile to re-create orphans (heartbeat also self-heals them)" +
@@ -603,11 +649,21 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
 
   if (audit && auditAt) {
     parts.push(
-      `last audit ${auditAt}: ${audit.alive ?? "?"}/${audit.expected ?? "?"} alive` +
+      `${auditLabel}: ${audit.alive ?? "?"}/${audit.expected ?? "?"} alive` +
         (typeof audit.unknown === "number" && audit.unknown > 0
           ? ` · ${audit.unknown} live-but-unregistered (adopt pending)`
           : "")
     );
+    if (auditStale) {
+      return {
+        id: "cron-registry",
+        label: "Cron registry",
+        status: "warn",
+        message: `${parts.join(" · ")} — audit is stale`,
+        hint:
+          "the heartbeat audits every beat, so an old audit means it is not running (its cron may have expired): run /agent:crons reconcile",
+      };
+    }
   } else {
     parts.push("not yet audited (runs on reconcile/heartbeat/list)");
   }

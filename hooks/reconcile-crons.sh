@@ -160,22 +160,30 @@ fi
 # different staleness signal (e.g. comparing the registry's lastSeenAlive to
 # the session start time, or a writeback-stamped sessionId).
 
-# --- 7. BUILD EXPECTED SET ---
-EXPECTED_LINES=""
+# --- 7. COUNT THE EXPECTED SET ---
+# Counted with jq, never `wc -l`: prompts may contain newlines, which made
+# the old header report hundreds of "entries" for a few dozen reminders.
+# The envelope deliberately carries counts only — no prompts. Listing every
+# entry inline grew past what survives context compaction (large registries
+# produced tens of KB and the steps got cut); the per-key arguments are
+# fetched on demand with `writeback.sh recreate-args`.
+COUNTS=""
 if [[ -f "$REGISTRY" ]]; then
-  EXPECTED_LINES=$(jq -r '
-    .entries[]
-    | select(.paused == false and .tombstone == null)
-    | "- key=\(.key) cron=\"\(.cron)\" prompt=\"\(.prompt)\" recurring=\(.recurring)"
+  COUNTS=$(jq -r '
+    [ ([.entries[] | select(.paused == false and .tombstone == null)] | length),
+      ([.entries[] | select(.paused == true and .tombstone == null)] | length),
+      ([.entries[] | select(.tombstone != null)] | length) ] | @tsv
   ' "$REGISTRY" 2>/dev/null || true)
 fi
+EXPECTED_COUNT=0 PAUSED_COUNT=0 TOMBSTONED_COUNT=0
+if [[ -n "$COUNTS" ]]; then
+  read -r EXPECTED_COUNT PAUSED_COUNT TOMBSTONED_COUNT <<< "$COUNTS"
+fi
 
-if [[ -z "$EXPECTED_LINES" ]]; then
+if [[ -z "$EXPECTED_COUNT" || "$EXPECTED_COUNT" == "0" ]]; then
   echo '[clawcode] Cron registry has no expected entries. Nothing to reconcile.' >&2
   exit 0
 fi
-
-EXPECTED_COUNT=$(printf '%s\n' "$EXPECTED_LINES" | wc -l | tr -d ' ')
 
 # --- 8. PLAN_ID (informational, for log traceability) ---
 PLAN_ID=""
@@ -187,9 +195,21 @@ else
   PLAN_ID=$(date +%s)
 fi
 
-# --- 9. CREATE RECURSION MARKER (cron-posttool.sh reads this to skip capture) ---
-mkdir -p "$MEMORY_DIR"
-touch "$RECONCILING_MARKER" 2>/dev/null || true
+# --- 9. RECURSION MARKER ---
+# Not touched here any more: STEP 4 touches memory/.reconciling right before
+# it replays registry crons, so a reconcile that never reaches STEP 4 (an
+# interrupted or compacted session) leaves no marker suppressing ad-hoc
+# CronCreate capture for the next 10 minutes. A STALE marker (>=10 min, the
+# hooks' own expiry) left behind by an earlier session is cleared here; a
+# fresh one may belong to a concurrent reconcile/import and is left alone.
+if [[ -f "$RECONCILING_MARKER" ]]; then
+  # GNU stat first, value-checked (BSD `stat -f` means --file-system on GNU).
+  MARKER_MTIME=$(stat -c %Y "$RECONCILING_MARKER" 2>/dev/null || true)
+  [[ "$MARKER_MTIME" =~ ^[0-9]+$ ]] || MARKER_MTIME=$(stat -f %m "$RECONCILING_MARKER" 2>/dev/null || true)
+  if [[ "$MARKER_MTIME" =~ ^[0-9]+$ ]] && (( $(date +%s) - MARKER_MTIME >= 600 )); then
+    rm -f "$RECONCILING_MARKER" 2>/dev/null || true
+  fi
+fi
 
 # --- 10. BUILD ENVELOPE IN VARIABLE (read -d '' avoids $()-paren-matching bug) ---
 # Note: steps use "first/second/third" instead of a)/b)/c) to avoid paren
@@ -200,36 +220,34 @@ IFS='' read -r -d '' ENVELOPE <<ENV || true
 
 === CLAWCODE RECONCILE ===
 PLAN_ID: $PLAN_ID
+EXPECTED: $EXPECTED_COUNT active reminder(s) in memory/crons.json ($PAUSED_COUNT paused, $TOMBSTONED_COUNT deleted — both skipped).
 
-The cron registry at memory/crons.json is the source of truth. A marker at memory/.reconciling is active to suppress PostToolUse capture during this reconcile. Execute the following steps in order.
+The cron registry at memory/crons.json is the source of truth; this envelope carries counts only. Execute the following steps in order.
 
 IMPORTANT: these steps are a SINGLE unit of work. If you reply to an interleaved message mid-reconcile, you MUST resume at the next pending STEP in the same turn — never end the turn while the last audit reports orphaned>0 and STEP 5's retry has not run. Until then you are NOT done.
 
 STEP 1: Call ToolSearch with query "select:CronList,CronCreate,CronDelete".
-STEP 2: Call CronList. Output is plain text — one line per alive job in the format:
-        <8hex-id> — <cron-expr> (recurring|one-shot) [session-only|durable]: <prompt>
-        Empty state is the literal string "No scheduled jobs.".
-STEP 3: Pipe the FULL CronList output (verbatim, including the "No scheduled jobs." line if that is the output) to: bash $WRITEBACK audit
-        It mechanically diffs the registry against the live list: refreshes lastSeenAlive, relinks entries that survived under a new task id, persists the result, and prints "orphan key=…" / "blocked key=…" lines plus a final summary line "audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M".
+STEP 2: Call CronList. It prints one line per live job, either "<id> — <cron> (recurring|one-shot) [session-only]: <prompt>" or, in newer Claude Code, "<id> — <schedule in words or cron> (recurring|one-shot) [session-only], next run <time>: <prompt cut at ~80 chars>…". Empty state is the literal "No scheduled jobs.".
+STEP 3: Pipe the FULL CronList output (verbatim) to: bash $WRITEBACK audit
+        It matches jobs to entries by task id (schedule/prompt text is informational), refreshes lastSeenAlive, relinks entries that survived under a new id, persists the result, and prints "orphan key=…" / "blocked key=…" lines plus "audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M".
         "blocked key=" lines mark entries with AMBIGUOUS live duplicates — NEVER recreate those (it would add a third copy); report them in STEP 7.
-        If it exits 4 (format drift / blank input), STOP — create nothing, skip to STEP 7 and report the drift to the user instead of a summary.
-STEP 4: If the audit reported orphaned=0, skip to STEP 6. Otherwise, for EACH "orphan key=" line from STEP 3 (orphan lines ONLY — never blocked lines), using that key's cron/prompt/recurring from the EXPECTED list below:
-        - Call CronCreate with that entry's cron, prompt, durable=true, recurring.
-        - Capture the 8-hex task_id from the "Scheduled ... job <id>" response.
-        - Run: bash $WRITEBACK set-alive --key <entry's key> --harness-task-id <new task_id>
+        If it exits 4 (unparseable CronList / blank input), STOP — create nothing, skip to STEP 7 and report the drift to the user instead of a summary.
+STEP 4: If the audit reported orphaned=0, skip to STEP 6. Otherwise first run: touch "$RECONCILING_MARKER"
+        (it lets registry crons through the cron-from.sh gate and keeps PostToolUse from capturing them as new reminders). Then for EACH "orphan key=" line (orphan lines ONLY — never blocked lines):
+        - Run: bash $WRITEBACK recreate-args --key <key>
+          It prints one JSON line {"key","cron","prompt","recurring","durable"}. Pass its cron, prompt and recurring values to CronCreate verbatim, JSON-decoded (a \n inside the prompt is a line break) — never retype, shorten or translate the prompt — with durable=true.
+        - Capture the 8-hex id from the CronCreate response ("Scheduled recurring job <id>" / "Scheduled one-shot task <id>").
+        - Run: bash $WRITEBACK set-alive --key <key> --harness-task-id <id>
         - If one CronCreate fails, CONTINUE with the remaining entries; report failures in STEP 7.
 STEP 5: If STEP 4 ran: call CronList again and pipe it to bash $WRITEBACK audit (same as STEP 3). If it STILL reports orphaned>0, repeat STEP 4 once for exactly the remaining orphan keys, then audit once more.
 STEP 6: If the latest audit reported unknown>0 AND blocked=0: pipe the latest CronList output to: bash $WRITEBACK adopt-unknown
-        (it skips task IDs already registered and adopts the rest as source=ad-hoc), then run one final CronList → bash $WRITEBACK audit so the persisted audit state is current.
+        (it adopts only jobs whose full prompt and schedule are recoverable from CronList, and prints "skipped id=… reason=…" for the rest), then run one final CronList → bash $WRITEBACK audit so the persisted audit state is current.
         If blocked>0, SKIP adoption entirely — adopting ambiguous live duplicates would cement them as separate reminders.
 STEP 7: Print one line, quoting the LAST audit summary line verbatim:
         [clawcode] Reconcile $PLAN_ID done: <last audit line> recreated=<N> failed=<F>
         If orphaned>0 remains, additionally tell the user in plain language: "<X> reminder(s) could not be re-created — run /agent:crons reconcile or /agent:doctor."
         If blocked>0, additionally tell the user: "<B> reminder(s) have ambiguous live duplicates in the harness — review with /agent:crons list, then link the right one (bash $WRITEBACK set-alive --key <key> --harness-task-id <id>) or delete the extras with CronDelete."
-STEP 8: Remove the recursion marker: rm -f "$RECONCILING_MARKER"
-
-EXPECTED ($EXPECTED_COUNT entries):
-$EXPECTED_LINES
+STEP 8: Remove the recursion marker (also when STEP 4 was skipped): rm -f "$RECONCILING_MARKER"
 ENV
 
 # --- 11. MIGRATION OFFER (conditional, appended to same envelope) ---
