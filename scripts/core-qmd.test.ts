@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { QmdManager, parseDurationMs, parseQmdHit, qmdNameKey } from "../lib/qmd-manager.ts";
+import { QmdManager, parseDurationMs, parseQmdHit, qmdHandelize } from "../lib/qmd-manager.ts";
 import { checkQmd, runDoctorFix } from "../lib/doctor.ts";
 import { loadConfig } from "../lib/config.ts";
 
@@ -446,38 +446,59 @@ test("qmd 2.x hits keep their text, line range and workspace path", (t) => {
     "memory/notas de voz ñandú.md#L1-L3",
     "MEMORY.md#L3-L3",
     "extra:whatsapp-logs/chat one.md#L2-L3",
-    "qmd://memory/deleted-since-indexing.md#L7-L7",
+    "memory/deleted-since-indexing.md#L7-L7",
   ]);
   assert.equal(results[0].snippet, "- made-up entry about the fixture garden\n- second made-up line");
   assert.equal(results[1].snippet, "# Notas\nmade-up voice note\nthird line");
   assert.equal(results[2].snippet, "- made-up fact");
   assert.equal(results[4].snippet, "stale made-up text");
   for (const r of results) assert.doesNotMatch(r.snippet, /^@@/, r.citation);
-  assert.deepEqual(results.map((r) => r.provenance?.class.kind), ["local", "local", "local", "channel", "legacy_unprovenanced"]);
+  assert.deepEqual(results.map((r) => r.provenance?.class.kind), ["local", "local", "local", "channel", "local"]);
   assert.equal(results[3].provenance?.sourceChannel, "whatsapp");
   assert.deepEqual(results.map((r) => r.score), [0.62, 0.6, 0.58, 0.57, 0.4]);
 });
 
-test("older qmd output, hits without text, and unknown collections", (t) => {
+test("older qmd output, hits without text; hits that cannot be placed are dropped", (t) => {
   const f = searchFixture(t, []);
   const file = path.join(f.ws, "memory", "2026-01-05.md");
   fs.writeFileSync(process.env.FAKE_QMD_SEARCH_JSON!, JSON.stringify([
     { path: file, content: "- made-up entry about the fixture garden", start_line: 3, end_line: 3, score: 0.9 },
     { file: "qmd://memory/2026-01-05.md", line: 4 },
     { file: "qmd://someone-elses/notes.md", line: 2, snippet: "@@ -2,1 @@\nnot ours" },
-    { file: "qmd://memory/../../../etc/hosts", line: 1 },
+    { file: "qmd://memory/../../../etc/hosts", line: 1, snippet: "@@ -1,1 @@\nnot ours either" },
+    { path: "/etc/hosts", content: "outside the workspace", start_line: 1 },
   ]));
   const results = f.manager().search("made-up question");
+  // Text with no place in the workspace or an extraPath would reach the scope
+  // filter as legacy_unprovenanced, which enforce mode lets through.
   assert.deepEqual(results.map((r) => r.citation), [
     "memory/2026-01-05.md#L3-L3",
     "memory/2026-01-05.md#L4-L4",
-    "qmd://someone-elses/notes.md#L2-L2",
-    "qmd://memory/../../../etc/hosts#L1-L1",
   ]);
   assert.equal(results[0].snippet, "- made-up entry about the fixture garden");
   assert.equal(results[1].snippet, "- second made-up line", "a hit without text gets the line it points at");
-  assert.equal(results[2].snippet, "not ours");
-  assert.equal(results[3].snippet, "", "nothing is read outside the collections");
+});
+
+test("channel logs keep their channel attribution, also when qmd renamed the file or it is gone", (t) => {
+  const f = searchFixture(t, []);
+  // An extraPath inside the workspace is still a channel source, as in the builtin index.
+  const inner = path.join(f.ws, "claude-whatsapp");
+  fs.mkdirSync(path.join(inner, "logs"), { recursive: true });
+  fs.writeFileSync(path.join(inner, "logs", "Familia 🏠.md"), "# Familia\nmade-up family chat line\n");
+  const cfgFile = path.join(f.ws, "agent-config.json");
+  const cfg = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+  cfg.memory.extraPaths = [...cfg.memory.extraPaths, inner];
+  fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2));
+  fs.writeFileSync(process.env.FAKE_QMD_SEARCH_JSON!, JSON.stringify([
+    { file: "qmd://extra-claude-whatsapp/logs/Familia-1f3e0.md", line: 2, snippet: "@@ -2,1 @@\nmade-up family chat line" },
+    { file: "qmd://extra-whatsapp-logs/renamed-since-indexing.md", line: 4, snippet: "@@ -4,1 @@\nmade-up message that moved" },
+  ]));
+  const results = f.manager().search("made-up question");
+  assert.deepEqual(results.map((r) => r.path), ["extra:claude-whatsapp/logs/Familia 🏠.md", "extra:whatsapp-logs/renamed-since-indexing.md"]);
+  for (const r of results) {
+    assert.equal(r.provenance?.class.kind, "channel", r.path);
+    assert.equal(r.provenance?.sourceChannel, "whatsapp", r.path);
+  }
 });
 
 test("snippet headers and qmd's file-name rewriting are parsed like qmd 2.5.3 prints them", () => {
@@ -486,7 +507,7 @@ test("snippet headers and qmd's file-name rewriting are parsed like qmd 2.5.3 pr
   assert.deepEqual(parseQmdHit({ snippet: "no header", line: 12 }), { startLine: 12, endLine: 12, snippet: "no header" });
   assert.deepEqual(parseQmdHit({ text: "old", startLine: "5", endLine: 2 }), { startLine: 5, endLine: 5, snippet: "old" });
   assert.deepEqual(parseQmdHit({}), { startLine: 1, endLine: 1, snippet: "" });
-  // Real file names next to the names qmd 2.5.3 printed for them.
+  // Real file names next to what qmd 2.5.3's own handelize() returned for them.
   for (const [real, shown] of [
     ["notas de voz ñandú.md", "notas-de-voz-ñandú.md"],
     ["Chat (Juan Pérez) & co.md", "Chat-Juan-Pérez-co.md"],
@@ -494,10 +515,18 @@ test("snippet headers and qmd's file-name rewriting are parsed like qmd 2.5.3 pr
     ["it's_here!.md", "it-s-here.md"],
     ["a__b  c--d.md", "a-b-c-d.md"],
     ["sub/Prueba.md", "sub/Prueba.md"],
+    ["🎉 party.md", "1f389-party.md"],
+    ["Familia 🏠.md", "Familia-1f3e0.md"],
+    ["a___b.md", "a/b.md"],
+    ["Cancio\u0301n.md", "Cancio-n.md"],
+    ["v1.2 notes.md", "v1-2-notes.md"],
+    ["$route.md", "$route.md"],
+    ["dir with space/x y.md", "dir-with-space/x-y.md"],
+    ["2026-11-12.md", "2026-11-12.md"],
+    ["MEMORY.md", "MEMORY.md"],
   ]) {
-    assert.equal(qmdNameKey(real), qmdNameKey(shown), `${real} ↔ ${shown}`);
+    assert.equal(qmdHandelize(real), shown, real);
   }
-  assert.notEqual(qmdNameKey("2026-01-05.md"), qmdNameKey("2026-01-06.md"));
 });
 
 test("memory_search over MCP returns QMD text and line citations", { timeout: 30_000 }, async (t) => {

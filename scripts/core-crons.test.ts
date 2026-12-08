@@ -526,6 +526,12 @@ test("mark-fired only takes a due, unfired one-shot with the same prompt", (t) =
   assert.equal(w.entry("older")!.firedAt ?? null, null);
   w.fire("Made-up reminder C");
   assert.ok(w.entry("older")!.firedAt);
+  // Due now vs. due in two minutes with the same prompt: the fire belongs to the one already due.
+  w.oneShot("due-now", "Made-up reminder G", w.now - 5, "a0000007");
+  w.oneShot("due-soon", "Made-up reminder G", w.now + 120, "a0000008");
+  w.fire("Made-up reminder G");
+  assert.ok(w.entry("due-now")!.firedAt);
+  assert.equal(w.entry("due-soon")!.firedAt ?? null, null);
   // A legacy one-shot without targetEpoch is matched by its prompt alone.
   w.fire("Made-up reminder D");
   assert.equal(w.entry("no-target")!.tombstoneReason, "fired");
@@ -542,6 +548,13 @@ test("mark-fired only takes a due, unfired one-shot with the same prompt", (t) =
   assert.equal(busy.tombstoneReason, "fired-late");
   assert.ok(busy.firedAt && busy.missedAt);
   assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed: pending=0$/m);
+
+  // Re-creating a retired key (e.g. a re-import) starts clean: no stale fire state.
+  const revive = w.wb(["upsert", "--key", "busy", "--source", "ad-hoc", "--cron", "59 7 7 7 *", "--prompt", "Made-up reminder F again", "--recurring", "false", "--target-epoch", String(w.now + 7200)]);
+  assert.equal(revive.code, 0, revive.err);
+  const revived = w.entry("busy")!;
+  assert.deepEqual([revived.tombstone, revived.firedAt, revived.missedAt, revived.missedNotifiedAt, revived.tombstoneReason], [null, undefined, undefined, undefined, undefined]);
+  assert.match(w.wb(["prune-expired"]).out, /pruned=0 missed=0/, "a revived future one-shot is not retired");
 });
 
 test("one-shots due before fire tracking began are retired silently, as before", (t) => {
@@ -594,6 +607,12 @@ test("missed --ack-all acknowledges what the listing shows, and old misses age o
   assert.equal(w.wb(["missed", "--ack", "m3"]).out.trim(), "acked key=m3");
   assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed: pending=0$/m);
   assert.equal(w.wb(["missed", "--grace", "soon"]).code, 2);
+  for (const flag of ["--ack", "--grace", "--show"]) {
+    const r = w.wb(["missed", flag]);
+    assert.equal(r.code, 2, `${flag} without a value must exit, not loop`);
+    assert.match(r.err, /needs a value/);
+  }
+  assert.equal(w.wb(["missed", "--ack", ""]).code, 2);
 });
 
 test("hooks.json runs the fire tracker on every submitted prompt", () => {
@@ -657,6 +676,27 @@ test("calling CronList is enough: the PostToolUse hook prunes, audits with full 
   assert.match(again, /^audit: alive=3\/3 orphaned=0 relinked=0 blocked=0 unknown=0$/m);
 });
 
+test("a past-due one-shot that CronList still lists is queued, not missed", (t) => {
+  const w = tracked(t);
+  assert.equal(w.wb(["set-alive", "--key", "heartbeat-default", "--harness-task-id", "2fff8a50"]).code, 0);
+  assert.equal(w.wb(["pause", "--key", "dreaming-default"]).code, 0);
+  w.oneShot("queued", "Reminder: made-up call while Claude was busy", w.now - 1200, "9a9a9a9a");
+  const ctx = JSON.parse(w.posttool(cronListCall({ jobs: [
+    job("2fff8a50", "*/30 * * * *", "Run /agent:heartbeat"),
+    job("9a9a9a9a", "0 7 7 7 *", "Reminder: made-up call while Claude was busy", { recurring: false }),
+  ] })).out).hookSpecificOutput.additionalContext;
+  assert.match(ctx, /^audit: alive=2\/2 orphaned=0 /m);
+  assert.doesNotMatch(ctx, /missed key=queued/);
+  assert.equal(w.entry("queued")!.tombstone, null);
+  // Once it runs, the UserPromptSubmit hook retires it as fired.
+  w.fire("Reminder: made-up call while Claude was busy");
+  assert.equal(w.entry("queued")!.tombstoneReason, "fired");
+  // Without the live id (e.g. after a restart), the same entry would be missed.
+  w.oneShot("gone", "Reminder: made-up call that never ran", w.now - 1200, "8b8b8b8b");
+  assert.match(w.wb(["prune-expired", "--keep-ids", "2fff8a50, 9a9a9a9a"]).out, /^missed key=gone /m);
+  assert.equal(w.wb(["prune-expired", "--keep-ids"]).code, 2);
+});
+
 test("the CronList hook also takes a text result, and reports what it cannot audit", (t) => {
   const w = linkedToSample(t);
   const text = JSON.parse(w.posttool(cronListCall(CURRENT_CRONLIST)).out).hookSpecificOutput.additionalContext;
@@ -710,7 +750,7 @@ test("hooks.json sends CronList results to the cron PostToolUse hook", () => {
   assert.ok(["CronCreate", "CronDelete"].every((n) => new RegExp(`^(${group.matcher})$`).test(n)));
 });
 
-test("large inputs stay fast: a 40-job structured CronList and a 60 KB prompt", { timeout: 60_000 }, (t) => {
+test("large inputs stay fast: a 40-job structured CronList, a 300 KB prompt, a 1.6 MB result", { timeout: 90_000 }, (t) => {
   // bash 3.2 (macOS /bin/bash) makes "${var//[[:space:]]/}" quadratic: the
   // structured CronList result (~20 KB for 15 real jobs) stalled the audit for
   // minutes. Blank checks are regex tests now.
@@ -724,10 +764,22 @@ test("large inputs stay fast: a 40-job structured CronList and a 60 KB prompt", 
   assert.match(JSON.parse(r.out).hookSpecificOutput.additionalContext, /audit: alive=0\/2 orphaned=2 relinked=0 blocked=0 unknown=40/);
   assert.ok(auditMs < 15_000, `CronList hook took ${auditMs} ms`);
 
+  // A pending one-shot does not make long prompts slow: a prompt far longer
+  // than any candidate is ruled out before jq normalizes its whitespace.
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal(w.wb(["upsert", "--key", "pending", "--source", "ad-hoc", "--cron", "1 2 3 4 *", "--prompt", "Made-up pending reminder", "--recurring", "false", "--target-epoch", String(now - 60)]).code, 0);
   t0 = Date.now();
-  const f = w.run(FIRED, [], JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt: "pasted made-up text ".repeat(3000) }));
+  const f = w.run(FIRED, [], JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt: "pasted made-up text ".repeat(15000) }));
   const firedMs = Date.now() - t0;
   assert.equal(f.code, 0);
   assert.equal(f.out, "");
-  assert.ok(firedMs < 5_000, `UserPromptSubmit hook took ${firedMs} ms on a 60 KB prompt`);
+  assert.ok(firedMs < 5_000, `UserPromptSubmit hook took ${firedMs} ms on a 300 KB prompt`);
+  assert.equal(w.entry("pending")!.firedAt ?? null, null);
+
+  // The parsed listing reaches jq through a file: a 1.6 MB structured result
+  // (past what one argv string may carry) is still audited.
+  const huge = Array.from({ length: 40 }, (_, i) => job((0xf0000000 + i).toString(16), `${i} 10 * * *`, `${"long made-up prompt body ".repeat(1600)}#${i}`));
+  const big = w.wb(["audit"], JSON.stringify({ jobs: huge }));
+  assert.equal(big.code, 0, big.err);
+  assert.match(big.out, /unknown=40/);
 });

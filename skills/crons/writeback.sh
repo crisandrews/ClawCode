@@ -210,20 +210,33 @@ def compatible($r; $e): ($r.recurring == $e.recurring) and _sched_ok($r; $e) and
 # runs one-shots set for :00 or :30 up to 90 s early. Entries without a
 # targetEpoch (created before it existed) cannot be checked and count as due.
 def _due($now): ((.targetEpoch // null) == null) or (.targetEpoch <= ($now + 180));
-# The registry entry a submitted prompt fired, or null. Candidates: unfired,
-# unpaused one-shots whose prompt equals the submitted one (whitespace-
-# insensitive). Preference: an active entry that is due (the most recent
-# one when several share the prompt), then an active entry without a
+# The registry entry a submitted prompt ($raw, as typed or fired) fired, or
+# null. Candidates: unfired, unpaused one-shots — active, or already retired
+# as missed — whose prompt equals the submitted one (whitespace-insensitive).
+# Cheap for ordinary prompts: no candidate, or a prompt far longer than any
+# candidate, is decided before the prompt is normalized (gsub over a pasted
+# 300 KB prompt takes jq tens of seconds). Preference: the active entry due
+# most recently (targetEpoch <= now), then the earliest one due within the
+# next 180 s (an early :00/:30 fire), then an active entry without a
 # targetEpoch, then one prune-expired already retired as missed (it came due
 # while the REPL was busy and ran afterwards).
-def _fired_pick($p; $now):
+def _fired_candidates:
   [.entries[]
    | select(.recurring == false and (.paused != true) and ((.firedAt // null) == null)
-            and (((.prompt // "") | _ws) == $p))] as $c
-  | (([$c[] | select(.tombstone == null and (.targetEpoch // null) != null and _due($now))] | sort_by(.targetEpoch) | last)
-     // ([$c[] | select(.tombstone == null and (.targetEpoch // null) == null)] | first)
-     // ([$c[] | select(.tombstone != null and .tombstoneReason == "missed" and _due($now))] | sort_by(.targetEpoch) | last))
-  | if . == null then null else .key end;
+            and (.tombstone == null or .tombstoneReason == "missed"))];
+def _fired_pick($raw; $now):
+  _fired_candidates as $c0
+  | if ($c0 | length) == 0 or ($raw | type) != "string" then null
+    elif ($raw | length) > (2 * ([$c0[] | (.prompt // "") | length] | max) + 64) then null
+    else
+      ($raw | _ws) as $p
+      | [$c0[] | select(((.prompt // "") | _ws) == $p)] as $c
+      | (([$c[] | select(.tombstone == null and (.targetEpoch // null) != null and .targetEpoch <= $now)] | sort_by(.targetEpoch) | last)
+         // ([$c[] | select(.tombstone == null and (.targetEpoch // null) != null and .targetEpoch > $now and _due($now))] | sort_by(.targetEpoch) | first)
+         // ([$c[] | select(.tombstone == null and (.targetEpoch // null) == null)] | first)
+         // ([$c[] | select(.tombstone != null and .tombstoneReason == "missed" and _due($now))] | sort_by(.targetEpoch) | last))
+      | if . == null then null else .key end
+    end;
 # Missed one-shots the user has not been told about: retired as missed, not
 # fired late since, not acknowledged, and missed within the last 7 days.
 def _missed_untold($now):
@@ -251,6 +264,17 @@ def _excerpt: (.prompt // "") | _ws | gsub("\""; "\u201d") | if length > 160 the
 _is_blank() {
   local re='[^[:space:]]'
   ! [[ $1 =~ $re ]]
+}
+
+# Write "$1" to a fresh temp file and print its path. Large JSON (the parsed
+# CronList carries every full prompt) goes to jq with --slurpfile, never as
+# an argument: Linux caps one argv string at 128 KiB, macOS the whole argv
+# near 1 MiB, and past that every audit would fail.
+_json_tmp() {
+  local f
+  f=$(mktemp "${TMPDIR:-/tmp}/clawcode-crons.XXXXXX") || return 1
+  printf '%s' "$1" > "$f" || { rm -f "$f"; return 1; }
+  printf '%s' "$f"
 }
 
 # Parse stdin (CronList output) into {rows, notes, bad, empty} JSON: the
@@ -505,7 +529,8 @@ cmd_upsert() {
           .targetEpoch = (if $tepoch == "" then (.targetEpoch // null) else ($tepoch | tonumber) end) |
           .lastSeenAlive = $now |
           (if .tombstone != null then
-             .tombstone = null | .createdAt = $now | del(.tombstoneReason)
+             .tombstone = null | .createdAt = $now
+             | del(.tombstoneReason, .firedAt, .missedAt, .missedNotifiedAt)
            else . end)
         else . end
       )
@@ -695,7 +720,10 @@ cmd_audit() {
   local now
   now=$(iso_now)
   local updated
-  updated=$(jq --argjson parsed "$parsed" --arg now "$now" "$JQ_CRONLIB"'
+  local parsed_file
+  parsed_file=$(_json_tmp "$parsed") || { echo "writeback.sh audit: could not write a temp file; registry left untouched" >&2; exit 1; }
+  updated=$(jq --slurpfile parsedS "$parsed_file" --arg now "$now" "$JQ_CRONLIB"'
+    $parsedS[0] as $parsed |
     ($parsed.rows) as $live |
     ($live | map(.id)) as $liveIds |
     def isLive($h): $h != null and ($liveIds | any(. == $h));
@@ -750,6 +778,7 @@ cmd_audit() {
     ._report = {orphanRows: $orphanRows, blockedRows: $blockedRows, relinked: $relinked, audit: .audit} |
     .updatedAt = $now
   ' "$REGISTRY" 2>/dev/null || true)
+  rm -f "$parsed_file"
 
   # Write safety (same rationale as prune-expired): only install a full,
   # valid registry — a failed jq piped into write_atomic would replace the
@@ -827,7 +856,10 @@ cmd_adopt_unknown() {
 
   local now updated
   now=$(iso_now)
-  updated=$(jq --argjson parsed "$parsed" --arg now "$now" "$JQ_CRONLIB"'
+  local parsed_file
+  parsed_file=$(_json_tmp "$parsed") || { echo "writeback.sh adopt-unknown: could not write a temp file; registry left untouched" >&2; exit 1; }
+  updated=$(jq --slurpfile parsedS "$parsed_file" --arg now "$now" "$JQ_CRONLIB"'
+    $parsedS[0] as $parsed |
     ([.entries[].harnessTaskId | select(. != null)]) as $claimed |
     ([.entries[] | select(.paused == false and .tombstone == null)]) as $active |
     ([$parsed.rows[] | select(.id as $i | ($claimed | any(. == $i)) | not)]) as $unknown |
@@ -862,6 +894,7 @@ cmd_adopt_unknown() {
     (if ($new | length) > 0 then .updatedAt = $now else . end) |
     ._report = $plan
   ' "$REGISTRY" 2>/dev/null || true)
+  rm -f "$parsed_file"
 
   if [[ -z "$updated" ]] || ! printf '%s' "$updated" \
       | jq -e '.version == 1 and (.entries | type == "array") and has("_report")' >/dev/null 2>&1; then
@@ -873,7 +906,15 @@ cmd_adopt_unknown() {
   local report
   report=$(printf '%s' "$updated" | jq -c '._report')
   if printf '%s' "$report" | jq -e 'any(.[]; .entry != null)' >/dev/null 2>&1; then
-    printf '%s' "$updated" | jq 'del(._report)' | write_atomic
+    local final
+    final=$(printf '%s' "$updated" | jq 'del(._report)' 2>/dev/null || true)
+    if [[ -z "$final" ]] || ! printf '%s' "$final" \
+        | jq -e '.version == 1 and (.entries | type == "array")' >/dev/null 2>&1; then
+      log_error "adopt-unknown: report strip produced invalid registry; write aborted"
+      echo "writeback.sh adopt-unknown: transform failed; registry left untouched" >&2
+      exit 1
+    fi
+    printf '%s\n' "$final" | write_atomic
   fi
   printf '%s' "$report" | jq -r '
     (.[] | select(.entry != null) | "adopted key=\(.entry.key) cron=\"\(.entry.cron)\""),
@@ -1036,6 +1077,24 @@ cmd_prune_expired() {
   #             began (no evidence either way): retired as before,
   #             "pruned key=…".
   # All three are tombstoned, so no reconcile or repair can resurrect them.
+  #
+  # --keep-ids <id,id,…>: task ids that are live in the harness right now
+  # (hooks/cron-posttool.sh passes the ids of the CronList it just saw). A
+  # one-shot still listed is not done even if its time passed — a prompt that
+  # came due while Claude was busy waits until the turn ends — so it is left
+  # alone unless it already has firedAt.
+  local keep_ids=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep-ids)
+        if [[ $# -lt 2 ]]; then echo "prune-expired: --keep-ids needs a value" >&2; exit 2; fi
+        keep_ids="$2"; shift 2;;
+      *) echo "prune-expired: unknown flag $1" >&2; exit 2;;
+    esac
+  done
+  local keep_json
+  keep_json=$(printf '%s' "$keep_ids" | jq -R -s -c 'split("[\\s,]+"; null) | map(select(length > 0))' 2>/dev/null || echo '[]')
+  [[ -n "$keep_json" ]] || keep_json='[]'
   acquire_lock
   [[ -f "$REGISTRY" ]] || { echo "prune-expired: pruned=0 missed=0 suspects=0 (no registry)"; return 0; }
   if ! jq -e '.version == 1 and has("entries")' "$REGISTRY" >/dev/null 2>&1; then
@@ -1051,9 +1110,11 @@ cmd_prune_expired() {
 
   # --- 1. Done one-shots (authoritative, zero heuristics) ---
   local plan
-  plan=$(jq -c --argjson now "$now_epoch" --argjson since "$since_epoch" '
+  plan=$(jq -c --argjson now "$now_epoch" --argjson since "$since_epoch" --argjson keep "$keep_json" '
     [ .entries[]
       | select(.paused == false and .tombstone == null and .recurring == false)
+      | select(((.firedAt // null) != null)
+               or ((.harnessTaskId // null) as $h | ($h != null and ($keep | any(. == $h))) | not))
       | if (.firedAt // null) != null then {key, kind: "fired", firedAt}
         elif (.targetEpoch // null) != null and .targetEpoch < $now then
           if $since != null and .targetEpoch >= $since then {key, kind: "missed", targetEpoch}
@@ -1176,8 +1237,7 @@ cmd_mark_fired() {
   _is_blank "$payload" && return 0
   now_epoch=$(date +%s)
   key=$(printf '%s' "$payload" | jq -r --slurpfile reg "$REGISTRY" --argjson now "$now_epoch" "$JQ_CRONLIB"'
-    (if (.prompt | type) == "string" then (.prompt | _ws) else "" end) as $p
-    | if $p == "" then empty else ($reg[0] | _fired_pick($p; $now) // empty) end
+    .prompt as $raw | $reg[0] | _fired_pick($raw; $now) // empty
   ' 2>/dev/null || true)
   [[ -n "$key" ]] || return 0
 
@@ -1185,9 +1245,9 @@ cmd_mark_fired() {
   now_iso=$(iso_now)
   local updated
   updated=$(printf '%s' "$payload" | jq --slurpfile reg "$REGISTRY" --argjson now "$now_epoch" --arg nowIso "$now_iso" "$JQ_CRONLIB"'
-    (.prompt | _ws) as $p
+    .prompt as $raw
     | $reg[0]
-    | _fired_pick($p; $now) as $k
+    | _fired_pick($raw; $now) as $k
     | if $k == null then . + {_fired: null}
       else
         .entries |= map(
@@ -1207,7 +1267,14 @@ cmd_mark_fired() {
   fi
   key=$(printf '%s' "$updated" | jq -r '._fired // empty')
   [[ -n "$key" ]] || return 0
-  printf '%s' "$updated" | jq 'del(._fired)' | write_atomic
+  local final
+  final=$(printf '%s' "$updated" | jq 'del(._fired)' 2>/dev/null || true)
+  if [[ -z "$final" ]] || ! printf '%s' "$final" \
+      | jq -e '.version == 1 and (.entries | type == "array")' >/dev/null 2>&1; then
+    log_error "mark-fired: final registry invalid; write aborted"
+    return 0
+  fi
+  printf '%s\n' "$final" | write_atomic
   echo "fired key=$key"
 }
 
@@ -1231,9 +1298,14 @@ cmd_missed() {
   local grace=900 ack_all=0 ack_keys="" show_key=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --grace) grace="${2:-}"; shift 2;;
-      --show) show_key="${2:-}"; shift 2;;
-      --ack) ack_keys="$ack_keys${2:-}"$'\n'; shift 2;;
+      --grace|--show|--ack)
+        if [[ $# -lt 2 || -z "$2" ]]; then echo "missed: $1 needs a value" >&2; exit 2; fi
+        case "$1" in
+          --grace) grace="$2";;
+          --show) show_key="$2";;
+          --ack) ack_keys="$ack_keys$2"$'\n';;
+        esac
+        shift 2;;
       --ack-all) ack_all=1; shift;;
       *) echo "missed: unknown flag $1" >&2; exit 2;;
     esac
@@ -1290,7 +1362,15 @@ cmd_missed() {
     exit 1
   fi
   if [[ "$(printf '%s' "$updated" | jq '._acked | length')" != "0" ]]; then
-    printf '%s' "$updated" | jq 'del(._acked)' | write_atomic
+    local final
+    final=$(printf '%s' "$updated" | jq 'del(._acked)' 2>/dev/null || true)
+    if [[ -z "$final" ]] || ! printf '%s' "$final" \
+        | jq -e '.version == 1 and (.entries | type == "array")' >/dev/null 2>&1; then
+      log_error "missed: final registry invalid; write aborted"
+      echo "missed: transform failed; registry left untouched" >&2
+      exit 1
+    fi
+    printf '%s\n' "$final" | write_atomic
   fi
   printf '%s' "$updated" | jq -r '._acked[] | "acked key=\(.)"'
   if [[ -n "$unknown" ]]; then
@@ -1335,7 +1415,7 @@ Usage:
   writeback.sh pause --key <k>
   writeback.sh resume --key <k> [--harness-task-id <id>]
   writeback.sh migration-mark --value <imported|declined|auto-imported>
-  writeback.sh prune-expired
+  writeback.sh prune-expired [--keep-ids <live task ids, comma-separated>]
   writeback.sh recreate-args --key <k>     (one JSON line: exact CronCreate args)
   writeback.sh mark-fired < <UserPromptSubmit payload>   (hooks/cron-fired.sh)
   writeback.sh missed [--grace <sec>] [--show <k>] [--ack <k>]... [--ack-all]

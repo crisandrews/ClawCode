@@ -65,7 +65,16 @@ if [[ "$TOOL_NAME" == "CronList" ]]; then
   if [[ -z "$LISTING" ]]; then
     CONTEXT="[clawcode] CronList auto-audit did not run: the hook received no CronList result. Pipe the FULL CronList output to: bash \"$WRITEBACK\" audit"
   else
-    bash "$WRITEBACK" prune-expired >/dev/null 2>&1 || true
+    # Ids live in this very listing: a one-shot still listed is queued, not
+    # missed, even if its time passed (it waits for the current turn to end).
+    LIVE_IDS=$(printf '%s' "$PAYLOAD" | jq -r '
+      .tool_response
+      | if type == "object" and ((.jobs // null) | type) == "array" then [.jobs[] | (.id? // empty) | strings]
+        elif type == "array" then [.[] | (.id? // empty) | strings]
+        elif type == "string" then [split("\n")[] | (capture("^(?<id>[0-9a-f]{8}) ").id? // empty)]
+        else [] end
+      | join(",")' 2>/dev/null || true)
+    bash "$WRITEBACK" prune-expired --keep-ids "$LIVE_IDS" >/dev/null 2>&1 || true
     AUDIT_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/clawcode-audit.XXXXXX" 2>/dev/null || echo "")
     if [[ -n "$AUDIT_ERR_FILE" ]]; then
       AUDIT_OUT=$(printf '%s' "$LISTING" | bash "$WRITEBACK" audit 2>"$AUDIT_ERR_FILE")
