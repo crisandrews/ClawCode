@@ -203,7 +203,7 @@ CronCreate (one-shot) ─► entry {recurring:false, targetEpoch}
           no repair re-creates it for next year)
         → listed by `writeback.sh missed` until acknowledged:
           SessionStart prints "=== CLAWCODE MISSED REMINDERS ===", the heartbeat
-          tells the user ("Recordatorio perdido: X, debía salir a las Y"),
+          tells the user in their language ("Missed reminder: X, was due at Y"),
           then `writeback.sh missed --ack <key>`
 ```
 
