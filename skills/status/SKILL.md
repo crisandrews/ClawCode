@@ -51,7 +51,7 @@ Show a compact status card with everything the user needs at a glance. Works fro
 
 ### CLI
 ```
-👽 **Wally** 👽
+🤖 **Atlas** 🤖
 🧠 Model: Opus 4.6 (1M context) · Context: 23%
 📊 Memory: 42 files, 120 chunks · builtin (QMD vsearch)
 ⏱️ Session: 15% (3h 20min left) · Week: 8% (Resets Fri, 6:00AM)

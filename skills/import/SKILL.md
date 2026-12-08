@@ -186,7 +186,7 @@ This creates registry entries for `heartbeat-default` (*/30 * * * *) and `dreami
 
 ### Step C — Import the agent's skills (interactive)
 
-The OpenClaw agent likely has skills it relied on (Wally has 44, Eva has 20+, etc.). Offer to import them, letting the user pick *all*, *some*, or *none*.
+The OpenClaw agent likely has skills it relied on (often 20 or more). Offer to import them, letting the user pick *all*, *some*, or *none*.
 
 **C.1 — Discover.** List everything under the source workspace's `skills/` directory. For each subdirectory, read the first ~20 lines of `SKILL.md` to get the frontmatter `name` and `description`.
 
@@ -286,7 +286,7 @@ Skills imported (<G+Y>):
   ✅ first-principles (green)
   ✅ deep-profile (green)
   ⚠️  shopping (yellow — uses `~/.openclaw/` at lines 15, 89)
-  ⚠️  wally-instagram (yellow — uses `message()` at line 42)
+  ⚠️  instagram-poster (yellow — uses `message()` at line 42)
   ...
 
 Skipped (<R>):

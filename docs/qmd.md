@@ -9,7 +9,7 @@ QMD ([github.com/tobi/qmd](https://github.com/tobi/qmd)) is an external tool tha
 Builtin (FTS5+BM25) does keyword matching. It works great for:
 
 - Exact phrases (`"shrimp allergy"`)
-- Named entities (`Cookie`, `Eva`, `blue`)
+- Named entities (`Cookie`, `Leo`, `blue`)
 - Terms that appear verbatim in memory
 
 Where it struggles:

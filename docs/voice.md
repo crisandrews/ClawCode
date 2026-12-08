@@ -178,10 +178,10 @@ If a messaging channel requires a specific format (e.g. WhatsApp wants Opus/OGG)
 
 ## Using the `sag` skill
 
-If you have the `sag` skill from an OpenClaw workspace (e.g. `~/.openclaw/workspace-wilson/skills/sag/`), you can install it into this agent with:
+If you have the `sag` skill from an OpenClaw workspace (e.g. `~/.openclaw/workspace-myagent/skills/sag/`), you can install it into this agent with:
 
 ```
-/agent:skill install /Users/you/.openclaw/workspace-wilson/skills/sag
+/agent:skill install /Users/you/.openclaw/workspace-myagent/skills/sag
 ```
 
 It documents ElevenLabs v3 audio tags, model tradeoffs, and pronunciation rules. Installing it gives the agent the prompt know-how without you teaching it from scratch. The skill is the same ClawCode SKILL.md format — it works as-is.

@@ -465,8 +465,13 @@ check("golden fixture parses identically to claude-whatsapp side", () => {
 check("golden fixture is byte-identical between OpenCLAUDE and claude-whatsapp repos", () => {
   const testDir = path.dirname(new URL(import.meta.url).pathname);
   const localFixture = path.join(testDir, "fixtures", "scope-envelope-v1.json");
-  const upstreamFixture =
-    "/Users/tenacious/Proyectos/ClaudeWhatsapp/tests/fixtures/scope-envelope-v1.json";
+  // A claude-whatsapp checkout next to this repo, or the one in CLAUDE_WHATSAPP_REPO.
+  const upstreamFixture = path.join(
+    process.env.CLAUDE_WHATSAPP_REPO ?? path.resolve(testDir, "..", "..", "claude-whatsapp"),
+    "tests",
+    "fixtures",
+    "scope-envelope-v1.json",
+  );
   if (!fs.existsSync(upstreamFixture)) {
     // claude-whatsapp not checked out alongside; skip the cross-repo
     // assertion rather than failing — keeps OpenCLAUDE's suite portable.

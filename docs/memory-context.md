@@ -30,10 +30,10 @@ From a single input message, up to three queries are produced:
 2. **Keywords** — top 5 keywords after stop-word filtering (EN + ES), joined by space. Only added if distinct from the original.
 3. **Persona** — proper nouns / names detected in the message, joined by space. Only added if any were found.
 
-Example: `"¿le gusta el jengibre a JC?"` →
-- Original: `¿le gusta el jengibre a JC?`
+Example: `"¿le gusta el jengibre a MJ?"` →
+- Original: `¿le gusta el jengibre a MJ?`
 - Keywords: `gusta jengibre`
-- Persona: `JC`
+- Persona: `MJ`
 
 ## Scoring
 
@@ -79,7 +79,7 @@ JSON format is useful for tests and for tools that want to render their own UI.
 ```
 ## Relevant prior context
 
-- [memory/2026-04-09.md#L3-L5] JC's dog Cookie loves carrots
+- [memory/2026-04-09.md#L3-L5] MJ's dog Cookie loves carrots
 - [MEMORY.md#L22-L24] Color preference: blue
 ```
 
@@ -89,7 +89,7 @@ When nothing meaningful is found, the digest is just `(No relevant prior context
 
 The active-memory reflex is designed for catch-all recall. Use `memory_search` directly when:
 
-- You know the exact query (`"what did JC order on the 5th"`)
+- You know the exact query (`"what did MJ order on the 5th"`)
 - You want many results past the digest cap
 - You're doing targeted retrieval for a tool's internal use, not agent context
 

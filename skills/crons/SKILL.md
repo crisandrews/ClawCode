@@ -169,8 +169,8 @@ to chat <chat-id>. Message style (<lang>): "<short-natural-message-in-user-lang>
 
 Example for an `es` user on WhatsApp:
 ```
-Reminder for JC: buy vitamins. Reply via the WhatsApp reply tool to
-chat 199999598137448@lid. Message style (es): "JC, acuérdate de comprar vitaminas 💊".
+Reminder for Ana: buy vitamins. Reply via the WhatsApp reply tool to
+chat 12345678901234@lid. Message style (es): "Ana, acuérdate de comprar vitaminas 💊".
 ```
 
 ### Step 4 — Confirm to the user

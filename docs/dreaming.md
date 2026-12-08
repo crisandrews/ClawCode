@@ -72,10 +72,10 @@ A single block written to `MEMORY.md`:
 ## Promoted by dreaming — 2026-04-12
 
 - **memory/2026-04-09.md#L12-L15** (score 0.72, 5 recalls across 4 days)
-  > JC's dog Cookie weighs 12kg and loves carrots. Allergic to shrimp.
+  > MJ's dog Cookie weighs 12kg and loves carrots. Allergic to shrimp.
 
 - **memory/2026-04-10.md#L3-L6** (score 0.64, 3 recalls across 2 days)
-  > Meeting with Eva — decided to rebuild the ingest pipeline with parquet.
+  > Meeting with Leo — decided to rebuild the ingest pipeline with parquet.
 ```
 
 The original chunk stays in its daily file (dreaming doesn't delete). Promotion = copy the content into MEMORY.md so future searches find it there too, with no decay penalty (MEMORY.md is evergreen).
@@ -91,12 +91,12 @@ Themes tonight: cookie, dog, eva, pipeline, shrimp.
 
 Promoted 2 memories to MEMORY.md:
 1. Cookie's weight and allergies (score 0.72)
-2. Pipeline rebuild decision with Eva (score 0.64)
+2. Pipeline rebuild decision with Leo (score 0.64)
 
 Skipped 8 candidates below threshold.
 
-Reflection: the agent keeps returning to dog-care facts and the Eva project.
-Recent signals suggest JC is planning meals (shrimp allergy surfaced) and mid-sprint on the pipeline rework.
+Reflection: the agent keeps returning to dog-care facts and the Leo project.
+Recent signals suggest MJ is planning meals (shrimp allergy surfaced) and mid-sprint on the pipeline rework.
 ```
 
 This is for you, not the agent. Readable. A retrospective of what the agent noticed mattered.

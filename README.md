@@ -212,7 +212,7 @@ launch command preserving existing channels. A new CLI launch is still needed
 to load Channels flags. `/agent:live status` distinguishes configuration from
 an actually verified connection; `/agent:live disable` preserves work and history. Steer/cancel are requests to the leader; native outcomes remain explicit.
 
-Guided setup: [`docs/live-setup.md`](docs/live-setup.md). This optional integration pairs ClawCode 1.8.0 with ClaudeLive 0.8.2+ and requires Node.js 24+ for the web. The generated launch environment is specific to the agent workspace; it does not overwrite global ClaudeLive plugin options. Wire contract: [`docs/live-bridge.md`](docs/live-bridge.md). Isolated test results and remaining pilot work: [`docs/live-verification.md`](docs/live-verification.md).
+Guided setup: [`docs/live-setup.md`](docs/live-setup.md). This optional integration pairs ClawCode 1.8.0+ with ClaudeLive 0.8.2+ and requires Node.js 24+ for the web. The generated launch environment is specific to the agent workspace; it does not overwrite global ClaudeLive plugin options. Wire contract: [`docs/live-bridge.md`](docs/live-bridge.md). Isolated test results and remaining pilot work: [`docs/live-verification.md`](docs/live-verification.md).
 
 LiveBridge also records the verified native session, exposes delivery recovery, merges native task cards, and supports owner-adopted WhatsApp task publications. It remains opt-in and requires a native probe hook as well as the leader ACK. See the [continuity limits](docs/live-bridge.md#whatsapp-continuity-and-remaining-limits) before using it with a daily agent.
 

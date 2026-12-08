@@ -138,7 +138,7 @@ function extractProperNouns(message: string): string[] {
     // Strip leading/trailing punctuation
     const t = raw.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
     if (!t) continue;
-    // Skip all-uppercase tokens that are short (like "OK") unless likely an initial like "JC"
+    // Skip all-uppercase tokens that are short (like "OK") unless likely an initial like "MJ"
     // Accept: starts with uppercase letter, has at least one lowercase OR is all-uppercase 2–5 letters
     const allUpper = t === t.toUpperCase();
     const startsUpper = /^\p{Lu}/u.test(t);
