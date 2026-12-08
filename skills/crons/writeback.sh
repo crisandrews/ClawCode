@@ -244,15 +244,26 @@ def _late($secs):
 def _excerpt: (.prompt // "") | _ws | gsub("\""; "\u201d") | if length > 160 then .[:159] + "\u2026" else . end;
 '
 
-# Parse stdin (CronList output) into {rows, notes, bad, empty} JSON.
+# True when "$1" has no non-whitespace character. A regex test on purpose:
+# bash 3.2 (macOS /bin/bash) makes "${var//[[:space:]]/}" quadratic — about
+# 10 s for a 6 KB CronList listing and minutes for CronList's structured
+# result (~20 KB), which would stall every audit and every prompt.
+_is_blank() {
+  local re='[^[:space:]]'
+  ! [[ $1 =~ $re ]]
+}
+
+# Parse stdin (CronList output) into {rows, notes, bad, empty} JSON: the
+# structured result when the input starts with "{" or "[", the text listing
+# otherwise.
 _parse_cronlist() {
-  local input first
+  local input json_re='^[[:space:]]*[[{]'
   input=$(cat)
-  first="${input#"${input%%[![:space:]]*}"}"
-  case "${first:0:1}" in
-    "{"|"[") printf '%s' "$input" | jq -c "$JQ_CRONLIB parse_cronjobs" ;;
-    *) printf '%s\n' "$input" | jq -R -s -c "$JQ_CRONLIB parse_cronlist" ;;
-  esac
+  if [[ $input =~ $json_re ]]; then
+    printf '%s' "$input" | jq -c "$JQ_CRONLIB parse_cronjobs"
+  else
+    printf '%s\n' "$input" | jq -R -s -c "$JQ_CRONLIB parse_cronlist"
+  fi
 }
 
 # Record a failed audit attempt WITHOUT touching entries or the last good
@@ -655,7 +666,7 @@ cmd_audit() {
   local input
   input=$(cat)
 
-  if [[ -z "${input//[[:space:]]/}" ]]; then
+  if _is_blank "$input"; then
     log_error "audit: blank stdin (expected CronList output or 'No scheduled jobs.')"
     _record_audit_failure "blank input"
     echo "writeback.sh audit: blank input — pipe the FULL CronList output (or the literal 'No scheduled jobs.'). Nothing was persisted." >&2
@@ -792,7 +803,7 @@ cmd_adopt_unknown() {
 
   local input
   input=$(cat)
-  if [[ -z "${input//[[:space:]]/}" ]]; then
+  if _is_blank "$input"; then
     return 0
   fi
 
@@ -1162,7 +1173,7 @@ cmd_mark_fired() {
   [[ -f "$REGISTRY" ]] || return 0
   local payload now_epoch now_iso key
   payload=$(cat)
-  [[ -n "${payload//[[:space:]]/}" ]] || return 0
+  _is_blank "$payload" && return 0
   now_epoch=$(date +%s)
   key=$(printf '%s' "$payload" | jq -r --slurpfile reg "$REGISTRY" --argjson now "$now_epoch" "$JQ_CRONLIB"'
     (if (.prompt | type) == "string" then (.prompt | _ws) else "" end) as $p

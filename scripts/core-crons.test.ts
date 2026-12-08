@@ -709,3 +709,25 @@ test("hooks.json sends CronList results to the cron PostToolUse hook", () => {
   assert.ok(new RegExp(`^(${group.matcher})$`).test("CronList"));
   assert.ok(["CronCreate", "CronDelete"].every((n) => new RegExp(`^(${group.matcher})$`).test(n)));
 });
+
+test("large inputs stay fast: a 40-job structured CronList and a 60 KB prompt", { timeout: 60_000 }, (t) => {
+  // bash 3.2 (macOS /bin/bash) makes "${var//[[:space:]]/}" quadratic: the
+  // structured CronList result (~20 KB for 15 real jobs) stalled the audit for
+  // minutes. Blank checks are regex tests now.
+  const w = workspace(t);
+  const body = "made-up instruction words ".repeat(80);
+  const jobs = Array.from({ length: 40 }, (_, i) => job((0xe0000000 + i).toString(16), `${i} 9 * * *`, `${body}#${i}`));
+  let t0 = Date.now();
+  const r = w.posttool(cronListCall({ jobs }));
+  const auditMs = Date.now() - t0;
+  assert.equal(r.code, 0, r.err);
+  assert.match(JSON.parse(r.out).hookSpecificOutput.additionalContext, /audit: alive=0\/2 orphaned=2 relinked=0 blocked=0 unknown=40/);
+  assert.ok(auditMs < 15_000, `CronList hook took ${auditMs} ms`);
+
+  t0 = Date.now();
+  const f = w.run(FIRED, [], JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt: "pasted made-up text ".repeat(3000) }));
+  const firedMs = Date.now() - t0;
+  assert.equal(f.code, 0);
+  assert.equal(f.out, "");
+  assert.ok(firedMs < 5_000, `UserPromptSubmit hook took ${firedMs} ms on a 60 KB prompt`);
+});
