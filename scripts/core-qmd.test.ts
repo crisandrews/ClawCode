@@ -33,6 +33,7 @@ case "\${1:-}" in
   collection)
     case "\${2:-}" in
       show)
+        if [ -n "\${FAKE_QMD_SHOW_HANG:-}" ]; then exec sleep "$FAKE_QMD_SHOW_HANG"; fi
         line=$(awk -F'\\t' -v n="\${3:-}" '$1 == n' "$DB")
         if [ -z "$line" ]; then echo "Collection not found: \${3:-}" >&2; exit 1; fi
         printf 'Collection: %s\\n  Path:     %s\\n  Pattern:  %s\\n' "$(cut -f1 <<<"$line")" "$(cut -f2 <<<"$line")" "$(cut -f3 <<<"$line")" ;;
@@ -51,6 +52,13 @@ case "\${1:-}" in
     echo "✓ All collections updated."
     if [ -n "\${FAKE_QMD_PENDING:-}" ]; then echo; echo "Run 'qmd embed' to update embeddings (\${FAKE_QMD_PENDING} unique hashes need vectors)"; fi ;;
   embed)
+    if [ -n "\${FAKE_QMD_EMBED_GRANDCHILD:-}" ]; then
+      # A helper that keeps the output pipe open after the parent is gone.
+      sleep 30 &
+      echo $! > "$FAKE_QMD_EMBED_GRANDCHILD"
+      wait
+      exit 0
+    fi
     sleep "\${FAKE_QMD_SLEEP:-0}"
     exit "\${FAKE_QMD_EMBED_EXIT:-0}" ;;
   search|vsearch|query) echo "[]" ;;
@@ -74,6 +82,8 @@ function fixture(t: TestContext, config: Record<string, unknown> = {}) {
   delete process.env.FAKE_QMD_PENDING;
   delete process.env.FAKE_QMD_EMBED_EXIT;
   delete process.env.FAKE_QMD_SLEEP;
+  delete process.env.FAKE_QMD_SHOW_HANG;
+  delete process.env.FAKE_QMD_EMBED_GRANDCHILD;
   const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : []).map((l) => {
     const [args, cfg, cache] = l.split("\t");
     return { args, cfg, cache };
@@ -202,6 +212,44 @@ test("concurrent refresh requests share one run; a held lock is respected", asyn
   // A lock whose owner is gone is taken over.
   fs.writeFileSync(path.join(f.ws, ".qmd", "refresh.lock", "owner"), `999999 ${Date.now()}\n`);
   assert.equal((await other.refresh({ force: true })).ran, true);
+});
+
+test("a timed-out qmd run is killed with everything it started, so the refresh and its lock are released", { timeout: 30_000 }, async (t) => {
+  const f = fixture(t, { update: { embedTimeoutMs: 300 } });
+  const pidFile = path.join(f.root, "helper.pid");
+  process.env.FAKE_QMD_EMBED_GRANDCHILD = pidFile;
+  const mgr = f.manager();
+  mgr.initialize();
+  const result = await Promise.race([mgr.refresh({ force: true }), delay(8_000).then(() => null)]);
+  assert.ok(result, "refresh still waiting on a process that holds qmd's output pipe");
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /qmd embed timed out/);
+  const pid = Number(fs.readFileSync(pidFile, "utf8"));
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (let i = 0; i < 40 && alive(); i++) await delay(50);
+  assert.equal(alive(), false, "the process qmd started was left running");
+  assert.equal(fs.existsSync(path.join(f.ws, ".qmd", "refresh.lock")), false, "refresh lock released");
+  assert.match(QmdManager.readState(f.ws).lastError ?? "", /qmd embed timed out/);
+
+  delete process.env.FAKE_QMD_EMBED_GRANDCHILD;
+  assert.equal((await mgr.refresh({ force: true })).ok, true, "the next refresh runs normally");
+});
+
+test("when qmd does not answer `collection show`, startup re-registers nothing", { timeout: 40_000 }, (t) => {
+  const f = fixture(t);
+  fs.rmSync(path.join(f.ws, "MEMORY.md")); // one collection, so one 10 s timeout
+  process.env.FAKE_QMD_SHOW_HANG = "20";
+  const checks = f.manager().ensureCollections();
+  assert.deepEqual(checks.map((c) => [c.name, c.ok]), [["memory", null]]);
+  assert.match(checks[0].detail ?? "", /did not answer/);
+  assert.deepEqual(f.commands(), ["collection show memory"], "no add/remove while qmd is not answering");
 });
 
 test("auto-refresh picks up a new memory file without a restart", async (t) => {

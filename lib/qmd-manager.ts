@@ -186,18 +186,30 @@ export class QmdManager {
     return specs;
   }
 
-  /** Where qmd says a collection points: string, null (missing) or undefined (could not tell). */
-  private collectionPath(name: string): string | null | undefined {
+  /**
+   * Where qmd says a collection points. "unreadable" = qmd answered but not in
+   * a shape we know (e.g. a version without `collection show`); "unavailable"
+   * = qmd did not answer (timeout, busy, spawn error) — nothing is changed then.
+   */
+  private lookupCollection(
+    name: string
+  ): { kind: "path"; path: string } | { kind: "missing" } | { kind: "unreadable" } | { kind: "unavailable" } {
     let out = "";
     try {
       out = this.runQmd(["collection", "show", name], { timeout: COLLECTION_TIMEOUT_MS, withStderr: true });
     } catch {
-      return undefined;
+      return { kind: "unavailable" };
     }
     const m = out.match(/^\s*Path:\s*(.+?)\s*$/m);
-    if (m) return m[1];
-    if (/not found/i.test(out)) return null;
-    return undefined;
+    if (m) return { kind: "path", path: m[1] };
+    if (/not found/i.test(out)) return { kind: "missing" };
+    return { kind: "unreadable" };
+  }
+
+  /** Where qmd says a collection points: string, null (missing) or undefined (could not tell). */
+  private collectionPath(name: string): string | null | undefined {
+    const found = this.lookupCollection(name);
+    return found.kind === "path" ? found.path : found.kind === "missing" ? null : undefined;
   }
 
   /** Validate the plugin-managed collections without changing anything. */
@@ -225,14 +237,19 @@ export class QmdManager {
     const repairs: NonNullable<QmdRefreshState["repairs"]> = [];
     const checks = this.desiredCollections().map((spec) => {
       const expected = realOrResolved(spec.path);
-      const actual = this.collectionPath(spec.name);
+      const found = this.lookupCollection(spec.name);
+      if (found.kind === "unavailable") {
+        // qmd busy or not answering: change nothing now; startup or doctor --fix retries later.
+        return { name: spec.name, expected, actual: null, ok: null, detail: "qmd did not answer `collection show`" } as QmdCollectionCheck;
+      }
+      const actual: string | null = found.kind === "path" ? found.path : null;
       const add = () =>
         this.runQmd(["collection", "add", spec.path, "--name", spec.name, "--mask", spec.mask], {
           timeout: UPDATE_TIMEOUT_MS,
           withStderr: true,
         });
       try {
-        if (actual === undefined) {
+        if (found.kind === "unreadable") {
           // Cannot inspect (older qmd?) — register; an "already exists" error is fine.
           add();
           return { name: spec.name, expected, actual: null, ok: null, detail: "could not read the collection from qmd" } as QmdCollectionCheck;
@@ -253,7 +270,7 @@ export class QmdManager {
           ...(ok ? {} : { detail: actual === null ? "could not create the collection" : `still points at ${after ?? actual}` }),
         } as QmdCollectionCheck;
       } catch (err) {
-        return { name: spec.name, expected, actual: actual ?? null, ok: null, detail: `qmd error: ${err instanceof Error ? err.message : String(err)}` } as QmdCollectionCheck;
+        return { name: spec.name, expected, actual, ok: null, detail: `qmd error: ${err instanceof Error ? err.message : String(err)}` } as QmdCollectionCheck;
       }
     });
     this.writeState((s) => ({
@@ -325,30 +342,55 @@ export class QmdManager {
       let output = "";
       let timedOut = false;
       let child: ReturnType<typeof spawn>;
+      // Own process group (POSIX) so a timeout also stops whatever a qmd
+      // wrapper script started, not just the wrapper.
+      const group = process.platform !== "win32";
       try {
-        child = spawn(this.command, args, { env: this.qmdEnv(), stdio: ["ignore", "pipe", "pipe"] });
+        child = spawn(this.command, args, { env: this.qmdEnv(), stdio: ["ignore", "pipe", "pipe"], detached: group });
       } catch (err) {
         resolve({ code: null, output: err instanceof Error ? err.message : String(err), timedOut: false });
         return;
       }
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+      let escalate: NodeJS.Timeout | null = null;
+      const finish = (code: number | null, extra = "") => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (escalate) clearTimeout(escalate);
+        resolve({ code, output: extra ? `${output}\n${extra}` : output, timedOut });
+      };
       const keep = (chunk: Buffer) => {
         output = (output + chunk.toString("utf-8")).slice(-20_000);
       };
       child.stdout?.on("data", keep);
       child.stderr?.on("data", keep);
-      const timer = setTimeout(() => {
+      // On timeout: SIGTERM, then SIGKILL, then give up waiting — a child
+      // that ignores signals must never keep the refresh (and its lock) open.
+      const kill = (signal: NodeJS.Signals) => {
+        try {
+          if (group && child.pid) process.kill(-child.pid, signal);
+          else child.kill(signal);
+        } catch {
+          try {
+            child.kill(signal);
+          } catch {}
+        }
+      };
+      timer = setTimeout(() => {
         timedOut = true;
-        child.kill("SIGTERM");
+        kill("SIGTERM");
+        escalate = setTimeout(() => {
+          kill("SIGKILL");
+          escalate = setTimeout(() => finish(null, "qmd did not exit after SIGKILL"), 5_000);
+          escalate.unref?.();
+        }, 10_000);
+        escalate.unref?.();
       }, timeoutMs);
       timer.unref?.();
-      child.on("error", (err) => {
-        clearTimeout(timer);
-        resolve({ code: null, output: `${output}\n${err.message}`, timedOut });
-      });
-      child.on("close", (code) => {
-        clearTimeout(timer);
-        resolve({ code, output, timedOut });
-      });
+      child.on("error", (err) => finish(null, err.message));
+      child.on("close", (code) => finish(code));
     });
   }
 

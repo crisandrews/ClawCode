@@ -82,13 +82,13 @@ qmd only returns what it has indexed: a new daily log is invisible to `qmd searc
 
 - shortly after startup, after memory files change (debounced by `update.debounceMs`, default 10 s), and on a periodic check every `update.interval` (default `5m`) that is a cheap no-op when nothing changed;
 - at most once per `update.interval` — a change inside the window is picked up when it ends — and never two at once (a lock in `.qmd/` also covers two sessions on one workspace);
-- in the background: `qmd update` (2 min limit) then `qmd embed` (`update.embedTimeoutMs`, default 5 min; a timed-out embed resumes on the next refresh), so tool calls are never blocked.
+- in the background: `qmd update` (2 min limit) then `qmd embed` (`update.embedTimeoutMs`, default 5 min; a timed-out embed resumes on the next refresh), so tool calls are never blocked. A run that hits its limit is stopped together with any process it started, so it can never hold the refresh open.
 
 The outcome is kept in `.qmd/refresh-state.json` and shown by `/agent:doctor` (`last refresh 4m ago`, pending embeddings, last error). `/agent:doctor --fix` forces a refresh. No heartbeat step or external script is needed.
 
 ### Collection paths
 
-ClawCode registers its collections in the agent's isolated QMD home (`<workspace>/.qmd`): `memory` → `<workspace>/memory` (`**/*.md`), `root-memory` → `<workspace>` (`MEMORY.md`, if present) and `extra-<dir>` for each `memory.extraPaths` entry, using qmd's `collection add <path> --name <name> --mask <glob>`. At every startup it checks where each of these collections points (`qmd collection show`) and re-registers any that points elsewhere — for example at a plugin directory left behind by an older version, which made qmd index nothing the agent writes. Doctor warns while a collection is missing or misplaced. Collections with other names are never touched.
+ClawCode registers its collections in the agent's isolated QMD home (`<workspace>/.qmd`): `memory` → `<workspace>/memory` (`**/*.md`), `root-memory` → `<workspace>` (`MEMORY.md`, if present) and `extra-<dir>` for each `memory.extraPaths` entry, using qmd's `collection add <path> --name <name> --mask <glob>`. At every startup it checks where each of these collections points (`qmd collection show`) and re-registers any that points elsewhere — for example at a plugin directory left behind by an older version, which made qmd index nothing the agent writes. If qmd does not answer that check in time (busy, hung), nothing is changed and the next startup or `/agent:doctor --fix` tries again. Doctor warns while a collection is missing or misplaced. Collections with other names are never touched.
 
 ## Search modes
 
