@@ -4,6 +4,7 @@
 
 ### Fixes
 
+- Deps/better-sqlite3: bump `^11` → `^13.0.3`. 11.x does not build on Node.js 26 (a removed V8 API) and its binary is ABI-specific, so a fresh plugin install or a Node upgrade left the memory index unable to load (#35). 13.x ships prebuilt N-API binaries for macOS/Linux/Windows (x64 + arm64) — `npm install` no longer compiles anything, even when npm skips install scripts. Node.js 22+ is now required (`engines`, README, launcher error text); CI runs Node 22, 24 and 26 on Ubuntu and macOS. `/agent:doctor` now recognizes native-module load failures (`NODE_MODULE_VERSION`, missing bindings, wrong architecture) and advises reinstalling the plugin dependencies instead of deleting `memory/.memory.sqlite`, which never fixed them. New `npm run test:core` suite.
 - Docs/publication: remove personal incident framing from public notes and document which source-repository files are suitable for distribution.
 - Docs/live: use generic ClawCode agent wording in setup guides, templates, tool descriptions and user-facing setup messages so instructions apply to any agent rather than assuming a personal assistant name.
 

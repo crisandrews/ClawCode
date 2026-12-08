@@ -15,6 +15,7 @@ import os from "os";
 import path from "path";
 import http from "http";
 import { execSync } from "child_process";
+import { fileURLToPath } from "url";
 import { loadConfig, collectScopeConfigWarnings } from "./config.ts";
 import { MemoryDB } from "./memory-db.ts";
 import { QmdManager } from "./qmd-manager.ts";
@@ -197,6 +198,39 @@ export function checkMemoryDir(workspace: string): DiagnosticCheck {
   };
 }
 
+/**
+ * better-sqlite3 load failures (wrong Node ABI, missing prebuilt binary,
+ * wrong CPU architecture, module not installed) are dependency problems.
+ * Deleting memory/.memory.sqlite never fixes them — it only throws the
+ * index away — so they get their own advice.
+ */
+const SQLITE_NATIVE_ERROR_RE =
+  /NODE_MODULE_VERSION|compiled against a different Node\.js version|Could not locate the bindings file|Cannot find (?:module|package) ['"]?better-sqlite3|better_sqlite3\.node|ERR_DLOPEN_FAILED|Module did not self-register|No native build was found|invalid ELF header|wrong architecture|incompatible architecture|dlopen\(/i;
+
+export function classifySqliteError(message: string): "native-module" | "database" {
+  return SQLITE_NATIVE_ERROR_RE.test(message) ? "native-module" : "database";
+}
+
+/** Directory the plugin runs from (where its node_modules live). */
+export function pluginRootDir(): string {
+  return (
+    process.env.CLAUDE_PLUGIN_ROOT ||
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+  );
+}
+
+export function sqliteFailureHint(message: string, pluginRoot: string = pluginRootDir()): string {
+  if (classifySqliteError(message) === "native-module") {
+    return (
+      `better-sqlite3 cannot load its native binary under Node ${process.version} (ABI ${process.versions.modules}). ` +
+      `This is a dependency problem — do NOT delete memory/.memory.sqlite. ` +
+      `Reinstall the plugin dependencies with the Node that runs Claude Code: cd "${pluginRoot}" && npm install ` +
+      `(if it persists: rm -rf node_modules && npm install). better-sqlite3 13+ ships prebuilt binaries, so no compiler is needed. Then run /mcp.`
+    );
+  }
+  return "The index file looks damaged or unreadable: move memory/.memory.sqlite aside (or delete it) and run /mcp — it is rebuilt from memory/*.md";
+}
+
 export function checkSqlite(workspace: string): DiagnosticCheck {
   let db: MemoryDB | null = null;
   try {
@@ -209,12 +243,14 @@ export function checkSqlite(workspace: string): DiagnosticCheck {
       message: `integrity OK · ${stats.files} files, ${stats.chunks} chunks indexed`,
     };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const native = classifySqliteError(message) === "native-module";
     return {
       id: "sqlite",
       label: "SQLite",
       status: "error",
-      message: `failed to open: ${err instanceof Error ? err.message : String(err)}`,
-      hint: "Delete memory/.memory.sqlite and reload — it will rebuild",
+      message: `${native ? "native module failed to load" : "failed to open"}: ${message.split("\n")[0]}`,
+      hint: sqliteFailureHint(message),
     };
   } finally {
     try {
@@ -1787,10 +1823,13 @@ function fixSqliteSync(workspace: string): FixResult {
       message: `indexed ${result.indexed}, unchanged ${result.unchanged}, removed ${result.removed}`,
     };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     return {
       id: "sqlite",
       applied: false,
-      message: `sync failed: ${err instanceof Error ? err.message : String(err)}`,
+      message:
+        `sync failed: ${message.split("\n")[0]}` +
+        (classifySqliteError(message) === "native-module" ? ` — ${sqliteFailureHint(message)}` : ""),
     };
   }
 }

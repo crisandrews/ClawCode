@@ -27,7 +27,7 @@ The skill is the preferred surface for humans. The MCP tool exists so WebChat, H
 | `config` | Config | `agent-config.json` exists + valid JSON | `ok` / `info` (using defaults) / `error` (malformed) |
 | `identity` | Identity | SOUL.md, IDENTITY.md, USER.md present and non-empty | `ok` / `warn` (empty) / `error` (missing) |
 | `memory-dir` | Memory dir | `memory/` exists and is writable; counts md files | `ok` / `warn` / `error` |
-| `sqlite` | SQLite | FTS5 DB opens + stats retrievable | `ok` / `error` |
+| `sqlite` | SQLite | FTS5 DB opens + stats retrievable. A `better-sqlite3` load failure (wrong Node ABI, missing binary) is reported as `native module failed to load` with reinstall advice — deleting the index never fixes it | `ok` / `error` |
 | `qmd` | QMD | Only checked if `memory.backend: "qmd"` — binary in PATH | `ok` / `error` / `off` (not configured) |
 | `bootstrap` | Bootstrap | `BOOTSTRAP.md` still present despite identity being filled | `ok` / `warn` (stale) / `info` (in progress) |
 | `http` | HTTP bridge | Pings `/health` if `http.enabled: true` | `ok` / `error` (unreachable) / `off` |
