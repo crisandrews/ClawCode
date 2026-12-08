@@ -17,6 +17,7 @@ const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".
 const WRITEBACK = path.join(repository, "skills", "crons", "writeback.sh");
 const RECONCILE = path.join(repository, "hooks", "reconcile-crons.sh");
 const POSTTOOL = path.join(repository, "hooks", "cron-posttool.sh");
+const FIRED = path.join(repository, "hooks", "cron-fired.sh");
 
 // The CronList shape printed by current Claude Code: schedule in words when
 // it can be rendered, ", next run …" before the colon, prompts cut with "…".
@@ -417,4 +418,177 @@ test("doctor shows the audit's age and never presents an old or failing audit as
   check = checkCronRegistry(w.ws);
   assert.equal(check.status, "warn");
   assert.match(check.message, /\(3d ago\): 5\/5 alive — audit is stale/);
+});
+
+// --- one-shots: fired vs missed ------------------------------------------------
+
+/** Workspace whose fire tracking began two hours ago (as if this version had been running since). */
+function tracked(t: TestContext) {
+  const w = workspace(t);
+  const file = path.join(w.ws, "memory", "crons.json");
+  const reg = w.registry() as Registry & { firedTracking?: { since: string } };
+  assert.ok(reg.firedTracking?.since, "seed-defaults starts fire tracking");
+  reg.firedTracking = { since: new Date(Date.now() - 2 * 3600_000).toISOString().replace(/\.\d{3}Z$/, "Z") };
+  fs.writeFileSync(file, JSON.stringify(reg, null, 2));
+  const now = Math.floor(Date.now() / 1000);
+  let minute = 0;
+  const oneShot = (key: string, prompt: string, targetEpoch: number | null, id: string) => {
+    const cron = `${minute++} 7 7 7 *`; // distinct per entry, like real one-shots
+    const args = ["upsert", "--key", key, "--harness-task-id", id, "--source", "ad-hoc", "--cron", cron, "--prompt", prompt, "--recurring", "false"];
+    if (targetEpoch !== null) args.push("--target-epoch", String(targetEpoch));
+    const r = w.wb(args);
+    assert.equal(r.code, 0, r.err);
+  };
+  // What Claude Code hands a UserPromptSubmit hook when a scheduled task fires.
+  const fire = (prompt: string) => w.run(FIRED, [], JSON.stringify({ session_id: "s", transcript_path: "/dev/null", cwd: w.ws, hook_event_name: "UserPromptSubmit", prompt }));
+  const sessionStart = (source: string) => w.run(RECONCILE, [], JSON.stringify({ hook_event_name: "SessionStart", source }));
+  for (const name of ["SOUL.md", "IDENTITY.md", "USER.md"]) fs.writeFileSync(path.join(w.ws, name), `# ${name}\nFixture.\n`);
+  return { ...w, now, oneShot, fire, sessionStart };
+}
+
+test("a fired one-shot is retired by the UserPromptSubmit hook; one that never fired is reported as missed", (t) => {
+  const w = tracked(t);
+  w.oneShot("fired", "Reminder for the fixture owner: water the made-up plants", w.now - 1800, "f1f1f1f1");
+  w.oneShot("never-fired", "Reminder for the fixture owner: call the made-up bakery", w.now - 1800, "f2f2f2f2");
+
+  const hook = w.fire("Reminder for the fixture owner: water the made-up plants");
+  assert.equal(hook.code, 0, hook.err);
+  assert.equal(hook.out, "", "UserPromptSubmit stdout would be injected into the conversation");
+  const fired = w.entry("fired")!;
+  assert.ok(fired.firedAt, "firedAt recorded");
+  assert.equal(fired.tombstone, fired.firedAt, "retired on the spot");
+  assert.equal(fired.tombstoneReason, "fired");
+
+  const prune = w.wb(["prune-expired"]);
+  assert.equal(prune.code, 0, prune.err);
+  assert.match(prune.out, /^missed key=never-fired due="\d{4}-\d{2}-\d{2} \d{2}:\d{2}"$/m);
+  assert.doesNotMatch(prune.out, /key=fired\b/);
+  assert.match(prune.out, /^prune-expired: pruned=0 missed=1 suspects=0$/m);
+  const missed = w.entry("never-fired")!;
+  assert.equal(missed.tombstoneReason, "missed");
+  assert.ok(missed.tombstone && missed.missedAt);
+  assert.match(missed.note, /\[missed .*: due \d{4}-\d{2}-\d{2} \d{2}:\d{2}, never fired\]/);
+  // Retired either way: neither is expected by the audit, so no repair re-creates them.
+  const audit = w.wb(["audit"], "No scheduled jobs.");
+  assert.match(audit.out, /audit: alive=0\/2 orphaned=2 /, "only the two default crons are expected");
+
+  const listed = w.wb(["missed"]);
+  assert.equal(listed.code, 0, listed.err);
+  assert.match(listed.out, /^missed key=never-fired due="[^"]+" late=30m prompt="Reminder for the fixture owner: call the made-up bakery"$/m);
+  assert.match(listed.out, /^missed: pending=1$/m);
+  assert.match(checkCronRegistry(w.ws).message, /1 missed reminder\(s\) not yet reported \(never-fired\)/);
+  assert.equal(checkCronRegistry(w.ws).status, "warn");
+
+  // The next session start tells the agent to report it; /clear and compaction do not.
+  const start = w.sessionStart("startup");
+  assert.equal(start.code, 0, start.err);
+  assert.match(start.out, /=== CLAWCODE MISSED REMINDERS ===\n.*never fired[\s\S]*missed key=never-fired due=/);
+  assert.match(start.out, /missed --ack <key>/);
+  assert.doesNotMatch(w.sessionStart("compact").out, /MISSED REMINDERS/);
+  assert.doesNotMatch(w.sessionStart("clear").out, /MISSED REMINDERS/);
+
+  const ack = w.wb(["missed", "--ack", "never-fired"]);
+  assert.equal(ack.code, 0, ack.err);
+  assert.equal(ack.out.trim(), "acked key=never-fired");
+  assert.ok(w.entry("never-fired")!.missedNotifiedAt);
+  assert.match(w.wb(["missed"]).out, /^missed: pending=0$/m);
+  assert.doesNotMatch(w.sessionStart("startup").out, /MISSED REMINDERS/);
+  assert.equal(checkCronRegistry(w.ws).message.includes("missed"), false);
+  const again = w.wb(["missed", "--ack", "never-fired"]);
+  assert.equal(again.code, 1);
+  assert.match(again.err, /not a pending missed reminder/);
+});
+
+test("mark-fired only takes a due, unfired one-shot with the same prompt", (t) => {
+  const w = tracked(t);
+  const file = path.join(w.ws, "memory", "crons.json");
+  w.oneShot("future", "Made-up reminder A", w.now + 3600, "a0000001");
+  w.oneShot("early", "Made-up reminder B", w.now + 60, "a0000002");
+  w.oneShot("older", "Made-up reminder C", w.now - 600, "a0000003");
+  w.oneShot("newer", "Made-up reminder C", w.now - 5, "a0000004");
+  w.oneShot("no-target", "Made-up reminder D", null, "a0000005");
+  w.upsert("recurring", "0 9 * * *", "Made-up reminder E");
+
+  // An ordinary prompt changes nothing (no write, no lock left behind).
+  const before = fs.readFileSync(file, "utf8");
+  for (const prompt of ["hola, ¿cómo estás?", "Made-up reminder A", "Made-up reminder E"]) {
+    assert.equal(w.fire(prompt).code, 0);
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), before, "a future one-shot or a recurring cron is never marked");
+  assert.equal(fs.existsSync(path.join(w.ws, "memory", ".crons-lock")), false);
+
+  // One-shots set for :00/:30 run up to 90 s early.
+  w.fire("Made-up reminder B");
+  assert.equal(w.entry("early")!.tombstoneReason, "fired");
+  // Same prompt twice: each fire takes one entry, the most recently due first.
+  w.fire("  Made-up   reminder C\r\n");
+  assert.ok(w.entry("newer")!.firedAt);
+  assert.equal(w.entry("older")!.firedAt ?? null, null);
+  w.fire("Made-up reminder C");
+  assert.ok(w.entry("older")!.firedAt);
+  // A legacy one-shot without targetEpoch is matched by its prompt alone.
+  w.fire("Made-up reminder D");
+  assert.equal(w.entry("no-target")!.tombstoneReason, "fired");
+  assert.equal(w.entry("future")!.tombstone, null);
+  assert.equal(w.entry("recurring")!.tombstone, null);
+
+  // Due while Claude was busy: prune retired it as missed, then the queued prompt ran.
+  w.oneShot("busy", "Made-up reminder F", w.now - 60, "a0000006");
+  assert.match(w.wb(["prune-expired"]).out, /^missed key=busy /m);
+  assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed key=busy /m);
+  assert.doesNotMatch(w.wb(["missed"]).out, /key=busy/, "a miss newer than the grace period is not reported yet");
+  w.fire("Made-up reminder F");
+  const busy = w.entry("busy")!;
+  assert.equal(busy.tombstoneReason, "fired-late");
+  assert.ok(busy.firedAt && busy.missedAt);
+  assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed: pending=0$/m);
+});
+
+test("one-shots due before fire tracking began are retired silently, as before", (t) => {
+  const w = workspace(t);
+  const now = Math.floor(Date.now() / 1000);
+  const r = w.wb(["upsert", "--key", "legacy", "--source", "ad-hoc", "--cron", "7 7 7 7 *", "--prompt", "Made-up legacy reminder", "--recurring", "false", "--target-epoch", String(now - 3600)]);
+  assert.equal(r.code, 0, r.err);
+  const prune = w.wb(["prune-expired"]);
+  assert.match(prune.out, /^pruned key=legacy$/m);
+  assert.match(prune.out, /^prune-expired: pruned=1 missed=0 suspects=0$/m);
+  const legacy = w.entry("legacy")!;
+  assert.equal(legacy.tombstoneReason, "expired");
+  assert.match(legacy.note, /\[auto-pruned .*: one-shot targetEpoch passed\]/);
+  assert.equal(legacy.missedAt ?? null, null);
+  assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed: pending=0$/m);
+
+  // An older registry without firedTracking gets it at the next session start, never backdated.
+  const file = path.join(w.ws, "memory", "crons.json");
+  const reg = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete reg.firedTracking;
+  fs.writeFileSync(file, JSON.stringify(reg, null, 2));
+  assert.equal(w.wb(["seed-defaults"]).code, 0);
+  const since = Date.parse(JSON.parse(fs.readFileSync(file, "utf8")).firedTracking.since);
+  assert.ok(Math.abs(since - Date.now()) < 120_000, "since = the first session start of this version");
+});
+
+test("missed --ack-all acknowledges what the listing shows, and old misses age out", (t) => {
+  const w = tracked(t);
+  w.oneShot("m1", "Made-up reminder one", w.now - 3600, "b0000001");
+  w.oneShot("m2", "Made-up \"quoted\" reminder two, long enough to be cut in the listing because it keeps going and going past the limit", w.now - 1800, "b0000002");
+  assert.match(w.wb(["prune-expired"]).out, /missed=2/);
+  const listing = w.wb(["missed"]).out;
+  assert.match(listing, /^missed key=m1 due="[^"]+" late=1h00m prompt="Made-up reminder one"$/m);
+  assert.match(listing, /^missed key=m2 due="[^"]+" late=30m prompt="Made-up \u201dquoted\u201d reminder two[^"]*\u2026"$/m);
+  const file = path.join(w.ws, "memory", "crons.json");
+  const reg = w.registry();
+  reg.entries.find((e) => e.key === "m1")!.missedAt = new Date(Date.now() - 8 * 24 * 3600_000).toISOString();
+  fs.writeFileSync(file, JSON.stringify(reg, null, 2));
+  assert.doesNotMatch(w.wb(["missed"]).out, /key=m1/, "missed more than 7 days ago");
+  const all = w.wb(["missed", "--ack-all"]);
+  assert.equal(all.out.trim(), "acked key=m2");
+  assert.match(w.wb(["missed"]).out, /^missed: pending=0$/m);
+  assert.equal(w.wb(["missed", "--grace", "soon"]).code, 2);
+});
+
+test("hooks.json runs the fire tracker on every submitted prompt", () => {
+  const hooks = JSON.parse(fs.readFileSync(path.join(repository, "hooks", "hooks.json"), "utf8")).hooks;
+  const commands = (hooks.UserPromptSubmit ?? []).flatMap((g: any) => g.hooks.map((h: any) => h.command));
+  assert.ok(commands.includes("bash ${CLAUDE_PLUGIN_ROOT}/hooks/cron-fired.sh"), JSON.stringify(commands));
 });

@@ -65,6 +65,11 @@ Parse the user's phrasing and route to the right flow:
    ```bash
    bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" prune-expired
    ```
+   Then list the one-shots that never fired (their time passed while Claude Code was closed or busy):
+   ```bash
+   bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" missed
+   ```
+   Each `missed key=<key> due="<when>" late=<how late> prompt="<excerpt>"` line goes at the top of the answer as ❌ — e.g. `❌ Recordatorio perdido: <what>, debía salir el <due>` — then acknowledge it so it is not reported again: `writeback.sh missed --ack <key>`. Don't run a missed reminder's task by yourself; offer to.
 
 2. Call `CronList`. Output is plain text, one line per live job, in one of two shapes depending on the Claude Code version:
    ```
@@ -413,6 +418,14 @@ rm -f "$CLAUDE_PROJECT_DIR/memory/.reconciling"
 If imports failed mid-batch, remove the marker anyway (don't leak it — posttool would skip captures for up to 10 minutes until the stale check kicks in).
 
 ---
+
+## Missed one-shot reminders
+
+A one-shot whose time passes while Claude Code is closed never fires — Claude Code does not catch up missed tasks. The plugin notices: `hooks/cron-fired.sh` (UserPromptSubmit) stamps `firedAt` when a reminder's prompt is actually submitted, and `prune-expired` retires a past-due one-shot without `firedAt` as **missed** instead of dropping it silently. Missed reminders are listed by `writeback.sh missed` (the SessionStart hook prints them in a `=== CLAWCODE MISSED REMINDERS ===` block, the heartbeat checks them too) until you acknowledge telling the user:
+
+1. Tell the user, in their language, on the channel the reminder was meant for when its prompt names one: `Recordatorio perdido: <what>, debía salir el <due>`.
+2. If the reminder asked you to do something (send a message, run a task), do not do it late on your own — say it didn't run and offer to do it now.
+3. `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" missed --ack <key>` (or `--ack-all` for everything the listing showed).
 
 ## Important notes
 

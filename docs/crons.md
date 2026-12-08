@@ -64,6 +64,7 @@ The helper supports BSD `date` (macOS) and GNU `date` (Linux) — detected at ru
   "version": 1,
   "updatedAt": "2026-04-13T15:00:00Z",
   "migration": { "openclawOffered": false, "openclawAnsweredAt": null },
+  "firedTracking": { "since": "2026-12-01T12:00:00Z" },
   "audit": {
     "at": "2026-04-13T15:00:00Z",
     "expected": 5,
@@ -109,12 +110,17 @@ The helper supports BSD `date` (macOS) and GNU `date` (Linux) — detected at ru
 | `harnessTaskId` | The 8-hex ID assigned by Claude Code when the cron was created. Changes every reconcile. |
 | `lastSeenAlive` | Last time the reconcile flow confirmed this cron was alive in `CronList`. |
 | `paused` | `true` → skipped by reconcile until resumed. |
-| `tombstone` | ISO timestamp set when the user deletes the entry or `prune-expired` retires a fired one-shot. Non-null entries are skipped by reconcile (resurrection-proof). Kept indefinitely; `/agent:doctor` warns when tombstones are older than 30 days. |
+| `tombstone` | ISO timestamp set when the user deletes the entry, or when a one-shot is retired (fired, missed or expired — see `tombstoneReason`). Non-null entries are skipped by reconcile (resurrection-proof). Kept indefinitely; `/agent:doctor` warns when tombstones are older than 30 days. |
 | `adoptedAt` | Non-null if the entry came from `adopt-unknown` (a cron that existed in harness but not in registry — e.g., hook crashed). |
-| `tombstoneReason` | Optional. `cron-delete` when the PostToolUse hook tombstoned the entry after a `CronDelete` (lets `pause` undo a delete that was really the first half of a legacy-order PAUSE). |
+| `tombstoneReason` | Optional. `cron-delete` when the PostToolUse hook tombstoned the entry after a `CronDelete` (lets `pause` undo a delete that was really the first half of a legacy-order PAUSE). For one-shots: `fired` (its prompt was submitted — see "One-shot fire tracking"), `missed` (its time passed and it never fired), `fired-late` (retired as missed, then the queued prompt ran after all), `expired` (time passed before fire tracking began; no evidence either way). |
+| `firedAt` | One-shots only: when Claude Code submitted the reminder's prompt (stamped by `hooks/cron-fired.sh` through `writeback.sh mark-fired`). |
+| `missedAt` | One-shots only: when `prune-expired` found the reminder's time had passed without it firing. |
+| `missedNotifiedAt` | When the agent acknowledged telling the user about a missed reminder (`writeback.sh missed --ack <key>`); until then it is listed by `writeback.sh missed`, the SessionStart hook and the heartbeat. |
 | `targetEpoch` | For one-shots: epoch seconds of the intended firing time, recorded at creation from `cron-from.sh`'s real date math (stamp line 3). `null` for recurring entries and for entries created before this field existed. This is what lets `prune-expired` retire fired one-shots safely — a 5-field cron carries no year, so date math alone cannot decide expiry. |
 
 Top-level `audit` (written by `writeback.sh audit`, absent until the first audit runs): the last mechanical CronList-vs-registry diff — `at`, `expected` (active entries), `alive`, `orphaned` (safe to auto-recreate), `relinked` (entries re-bound to a surviving harness id instead of recreated), `blocked` (entries with AMBIGUOUS live duplicates — never auto-recreated, surfaced for manual resolution), `unknown` (live harness crons not in the registry), `orphanKeys[]`, `blockedKeys[]`, `format` (`cron` = every job showed a raw cron and a full prompt, `schedule-text` = newer CronList with schedules in words / cut prompts, `empty`) and `notes[]` (`scheduled-tasks-disabled` when CronList said scheduled tasks are off in that session). This is what `/agent:doctor` reads offline to warn about reminders that are registered but not firing (issue #32's silent-orphan failure mode).
+
+Top-level `firedTracking` (`{since}`): when this registry started recording `firedAt` (the first SessionStart that ran a version with `hooks/cron-fired.sh`). One-shots due before it carry no evidence either way, so `prune-expired` retires those silently (`expired`) instead of reporting every one as missed right after an upgrade.
 
 Top-level `auditFailure` (`{at, reason}`): written when an audit attempt exits 4 (unparseable CronList or blank input) — entries and the last good `audit` are left untouched — and cleared by the next successful audit. Doctor uses it to say "audit failing since …" instead of presenting an old `audit` as current.
 
@@ -123,9 +129,10 @@ Top-level `auditFailure` (`{at, reason}`): written when an audit attempt exits 4
 ### Components
 
 - **`bin/cron-from.sh`** — deterministic cron expression generator (see "Time arithmetic" above). Pure bash + jq; no LLM math. Single source of truth for converting natural-language times into cron expressions in host-local TZ.
-- **`skills/crons/writeback.sh`** — the sole writer to the registry. Subcommands: `seed-defaults`, `upsert`, `tombstone`, `set-alive`, `adopt-unknown`, `audit`, `pause`, `resume`, `migration-mark`, `prune-expired`, plus the read-only `recreate-args --key <k>` (one JSON line with the exact `CronCreate` arguments of an entry — repair loops use it so prompts are copied from the registry, never from a truncated `CronList` line). Atomic write (tmp-file + mv), lockfile-protected (`memory/.crons-lock/`). `set-alive` and `audit` also refresh the `.reconciling` marker mtime when the marker exists **and is still fresh (<10 min)**, so the hooks' bypass window slides as long as a reconcile keeps making real progress — a stale marker left by a crashed reconcile is never resurrected. `prune-expired` tombstones `recurring=false` entries whose `targetEpoch` already passed, and reports legacy date-shaped entries (no `targetEpoch`) as suspects without mutating them. `audit` is the mechanical completion check: it takes the FULL `CronList` output on stdin in either harness shape (see "CronList contract" below; blank input or any line that is neither a job line nor the known "scheduled tasks are turned off" header = exit 4, entries untouched, only `auditFailure` recorded), matches jobs to entries **by task id** (schedule and prompt text are informational), refreshes `lastSeenAlive` for confirmed-alive entries, safely relinks an orphaned entry when exactly one unclaimed live job is compatible with it and no other orphan is — the "CronCreate succeeded but set-alive never ran" case; compatible = same recurring flag, same prompt (a prompt shown cut with `…` must be a prefix of the registry prompt) and a schedule equal to the entry's cron or to that cron rendered in words the way Claude Code renders it (unknown wording counts as compatible, so ambiguity ends up blocked rather than duplicated) — and classifies the rest: `orphan` (no matching live cron; safe for callers to recreate) vs `blocked` (matching live duplicates exist but the link is ambiguous; callers must NEVER auto-recreate these — that would add a third copy — and must skip `adopt-unknown` while any exist). Persists the `.audit` summary and prints `orphan key=…` / `blocked key=…` lines plus `audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M`.
-- **`hooks/reconcile-crons.sh`** — SessionStart. Seeds defaults, prunes expired one-shots (best-effort, never blocks the reconcile), cleans legacy `.crons-created` and a stale (≥10 min) `.reconciling` marker, detects migration need, emits a reconcile envelope for the agent to execute. The envelope carries **counts only** (active / paused / deleted, counted with `jq`) — never the prompts, which made it grow past what survives context compaction on large registries; the agent fetches each orphan's arguments with `recreate-args`.
+- **`skills/crons/writeback.sh`** — the sole writer to the registry. Subcommands: `seed-defaults`, `upsert`, `tombstone`, `set-alive`, `adopt-unknown`, `audit`, `pause`, `resume`, `migration-mark`, `prune-expired`, `mark-fired` (stdin: a UserPromptSubmit payload), `missed [--grace <s>] [--ack <k>]… [--ack-all]`, plus the read-only `recreate-args --key <k>` (one JSON line with the exact `CronCreate` arguments of an entry — repair loops use it so prompts are copied from the registry, never from a truncated `CronList` line). Atomic write (tmp-file + mv), lockfile-protected (`memory/.crons-lock/`). `set-alive` and `audit` also refresh the `.reconciling` marker mtime when the marker exists **and is still fresh (<10 min)**, so the hooks' bypass window slides as long as a reconcile keeps making real progress — a stale marker left by a crashed reconcile is never resurrected. `prune-expired` retires `recurring=false` entries that are done — `fired` (`firedAt` set), `missed` (`targetEpoch` passed without firing, due after `firedTracking.since`) or `expired` (passed before fire tracking began) — and reports legacy date-shaped entries (no `targetEpoch`) as suspects without mutating them. `missed` lists missed reminders the user has not been told about and `--ack` records that they were. `audit` is the mechanical completion check: it takes the FULL `CronList` output on stdin in either harness shape (see "CronList contract" below; blank input or any line that is neither a job line nor the known "scheduled tasks are turned off" header = exit 4, entries untouched, only `auditFailure` recorded), matches jobs to entries **by task id** (schedule and prompt text are informational), refreshes `lastSeenAlive` for confirmed-alive entries, safely relinks an orphaned entry when exactly one unclaimed live job is compatible with it and no other orphan is — the "CronCreate succeeded but set-alive never ran" case; compatible = same recurring flag, same prompt (a prompt shown cut with `…` must be a prefix of the registry prompt) and a schedule equal to the entry's cron or to that cron rendered in words the way Claude Code renders it (unknown wording counts as compatible, so ambiguity ends up blocked rather than duplicated) — and classifies the rest: `orphan` (no matching live cron; safe for callers to recreate) vs `blocked` (matching live duplicates exist but the link is ambiguous; callers must NEVER auto-recreate these — that would add a third copy — and must skip `adopt-unknown` while any exist). Persists the `.audit` summary and prints `orphan key=…` / `blocked key=…` lines plus `audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M`.
+- **`hooks/reconcile-crons.sh`** — SessionStart. Seeds defaults, prunes expired one-shots (best-effort, never blocks the reconcile), lists missed reminders for the agent to report (at startup/resume; not after `/clear` or compaction), cleans legacy `.crons-created` and a stale (≥10 min) `.reconciling` marker, detects migration need, emits a reconcile envelope for the agent to execute. The envelope carries **counts only** (active / paused / deleted, counted with `jq`) — never the prompts, which made it grow past what survives context compaction on large registries; the agent fetches each orphan's arguments with `recreate-args`.
 - **`hooks/cron-posttool.sh`** — PostToolUse. Captures ad-hoc `CronCreate` (as `source: ad-hoc`) and tombstones on `CronDelete`. Also persists the helper's target epoch (stamp line 3) as `targetEpoch` when the stamp cron matches the created cron. Tolerant of the current and legacy harness response formats (`CronDelete` now answers `{"id": …}`; PostToolUse only fires on success, so it tombstones unless the response explicitly reports a failure). Capture of `CronCreate` is suppressed while the `memory/.reconciling` marker is fresh (prevents duplicates during reconcile / import / resume batches); `CronDelete` is **never** suppressed — a suppressed delete left the entry active and the next reconcile resurrected it.
+- **`hooks/cron-fired.sh`** — UserPromptSubmit. Pipes every submitted prompt to `writeback.sh mark-fired`, which stamps `firedAt` on the due one-shot with that prompt and retires it. Silent (this event's stdout would be added to the conversation), never blocks a prompt, and writes nothing for ordinary prompts (one jq pass, no lock).
 - **`hooks/cron-pretool.sh`** — PreToolUse. Gates `CronCreate` so the cron expression must come from a recent `bin/cron-from.sh` invocation. Reads `memory/.cron-last-stamp` (three lines: cron, epoch, target epoch; the gate consumes the first two), exits 2 with a pedagogical stderr message if the stamp is missing, stale (>120s), or its cron doesn't match `tool_input.cron` — every rejection also teaches the mid-reconcile recovery (re-touch the marker and retry). Same `.reconciling` bypass as the posttool hook — SessionStart reconcile replays crons from the registry and must not be gated.
 - **`skills/crons/SKILL.md`** — agent-facing dispatcher. Routes subcommand phrasings (and natural-language requests) to the right flow, calls `bin/cron-from.sh` for time math, then `CronCreate` / `CronDelete` as needed.
 
@@ -135,8 +142,11 @@ Top-level `auditFailure` (`{at, reason}`): written when an audit attempt exits 4
 1. hooks/reconcile-crons.sh (SessionStart)
    a. Inject identity (SOUL/IDENTITY/USER)
    b. writeback.sh seed-defaults  (idempotent if valid; quarantines+rebuilds if corrupt)
-   b2. writeback.sh prune-expired  (best-effort: tombstones one-shots whose
-       targetEpoch passed; reports legacy date-shaped suspects in the banner)
+   b2. writeback.sh prune-expired  (best-effort: retires fired, missed and
+       expired one-shots; reports legacy date-shaped suspects in the banner)
+   b3. writeback.sh missed --grace 0  (startup/resume only): print the
+       "=== CLAWCODE MISSED REMINDERS ===" block — tell the user, then
+       writeback.sh missed --ack <key>
    c. Remove legacy .crons-created marker
    d. Detect migration (IMPORT_BACKLOG.md + ~/.openclaw/cron/jobs.json + unanswered)
    e. Remove a stale (>=10 min) memory/.reconciling left by an earlier session
@@ -174,6 +184,29 @@ User: "remind me in 4 hours to exercise"
       carrying targetEpoch from the stamp's line 3 (when the stamp cron matches)
 ```
 
+### One-shot fire tracking (fired vs missed)
+
+Claude Code deletes a one-shot after it runs and never catches up one whose time passed while it was closed (`--resume` does not restore past one-shots either). Before fire tracking, `prune-expired` could only see that `targetEpoch` had passed, so a reminder that never went out was retired exactly like one that did — silently. Now:
+
+```
+CronCreate (one-shot) ─► entry {recurring:false, targetEpoch}
+   │
+   ├─ fires: Claude Code submits its prompt as a turn
+   │    → UserPromptSubmit → hooks/cron-fired.sh → writeback.sh mark-fired
+   │    → firedAt=now, tombstone=now, tombstoneReason=fired     (done; never re-created)
+   │
+   └─ never fires (Claude Code closed, or the job was lost)
+        → next prune-expired (SessionStart, heartbeat, list, reconcile)
+        → tombstone=now, tombstoneReason=missed, missedAt=now  (out of the schedule, so
+          no repair re-creates it for next year)
+        → listed by `writeback.sh missed` until acknowledged:
+          SessionStart prints "=== CLAWCODE MISSED REMINDERS ===", the heartbeat
+          tells the user ("Recordatorio perdido: X, debía salir a las Y"),
+          then `writeback.sh missed --ack <key>`
+```
+
+Matching rules in `mark-fired`: the submitted prompt must equal the entry's prompt (whitespace-insensitive); only unpaused, unfired one-shots that are due count (`targetEpoch` at most 180 s ahead — one-shots set for `:00`/`:30` run up to 90 s early); among several with the same prompt the most recently due one is taken, then one without `targetEpoch`. A prompt that came due while Claude was busy runs once it is idle: if `prune-expired` had already retired it as missed, the late fire marks it `fired-late` and it leaves the missed list. That is also why `missed` hides misses younger than 15 minutes by default (`--grace`), and why the SessionStart hook skips the report after `/clear` and compaction. Reminders missed more than 7 days ago stop being listed. Missed reminders that asked the agent to act (send a message, run a task) are reported, never executed late on the agent's own initiative.
+
 ### Failure modes (all non-blocking)
 
 | Failure | Behavior |
@@ -190,7 +223,8 @@ User: "remind me in 4 hours to exercise"
 | Same cron + prompt re-inserted under a different key | `writeback.sh upsert` refuses with exit 5 and a pedagogical message pointing at the existing entry. Prevents the "hook captured as `harness-<id>` then manual upsert with custom key" duplicate pattern. `--source openclaw-import` is exempt (batch imports may carry repeated payloads). |
 | `CronCreate` called without a fresh `cron-from.sh` stamp | `hooks/cron-pretool.sh` blocks with exit 2 and a stderr message instructing the agent to run the helper. Covers the three failure modes of skipping the helper: no stamp at all, stamp stale (>120s), or stamp cron doesn't match `tool_input.cron`. Bypassed only when `memory/.reconciling` marker is fresh (<10 min since its last refresh). |
 | Reconcile outlives the 10-min marker (chat interleaved between batches) | `writeback.sh set-alive` refreshes the marker mtime on every recreated entry, so the bypass window slides with real progress. If it still expires, every pretool rejection teaches the recovery: re-touch `memory/.reconciling` and retry. Note the sliding window also extends PostToolUse capture suppression for ad-hoc creates issued mid-reconcile. |
-| One-shot reminder already fired | `prune-expired` (run by every SessionStart reconcile) tombstones `recurring=false` entries whose `targetEpoch` passed, so they stop being resurrected a year later. Legacy date-shaped entries without `targetEpoch` are only REPORTED as suspects in the banner — the year of a 5-field cron is ambiguous, so they are never auto-removed; the user verifies and runs `/agent:crons delete <key>`. Intentional annuals (created >7 days before their date) are not flagged. |
+| One-shot came due while Claude Code was closed (or the job was lost) | Never fired, so no `firedAt`: `prune-expired` retires it as `missed` and `writeback.sh missed` keeps it listed — reported at the next SessionStart and by the heartbeat — until the agent acknowledges telling the user. Before fire tracking it was retired silently (`[auto-pruned …]`). |
+| One-shot reminder already fired | `hooks/cron-fired.sh` retires it the moment its prompt is submitted; `prune-expired` (run by every SessionStart reconcile) also retires `recurring=false` entries that fired or whose `targetEpoch` passed, so they stop being resurrected a year later. Legacy date-shaped entries without `targetEpoch` are only REPORTED as suspects in the banner — the year of a 5-field cron is ambiguous, so they are never auto-removed; the user verifies and runs `/agent:crons delete <key>`. Intentional annuals (created >7 days before their date) are not flagged. |
 
 ## Harness assumptions (verified empirically 2026-04-13)
 
@@ -212,6 +246,7 @@ new: <8hex> — <schedule> (recurring|one-shot)[ [session-only]][, next run <tim
 
 In the new shape `<schedule>` is the cron rendered in words when Claude Code can (`Every 30 minutes`, `Every day at 9:00 PM`, `Weekdays at 7:45 AM`, `Every Monday at 8:00 AM`, `Every hour at :15`) and the raw cron otherwise (`17 10,15,21 * * *`, one-shot dates such as `21 15 2 12 *`); the `[session-only]` tag is omitted for durable jobs; `next run` includes the scheduler's per-job offset; and the prompt is cut to its first line and about 80 columns, ending in `…`. A header line `Scheduled tasks are turned off in this session, …` may precede the jobs. `writeback.sh` parses both shapes with one jq parser, matches by task id, and treats schedule and prompt text as informational. `CronDelete` answers `{"id": "<id>"}` (shown as `Cancelled job <id>.`); an unknown id fails validation and goes to PostToolUseFailure, not PostToolUse.
 7. **Recurring tasks auto-expire after 7 days** in the harness. Reconcile recreates them.
+8. **A fired task's prompt is submitted as a turn.** It reaches `UserPromptSubmit` hooks like a typed prompt (Claude Code documents that the event fires for session-scoped scheduled tasks), and the transcript entry carries `turnOrigin: "scheduled"` and `scheduledTaskId`. One-shots delete themselves after running; missed fires are not caught up.
 
 ## What the fix does NOT do
 

@@ -14,6 +14,7 @@ Run the agent's periodic checks. Triggered every 30 minutes by a local cron, or 
    - Load the tools once per session if needed: `ToolSearch(query="select:CronList,CronCreate")`.
    - Retire fired one-shots FIRST so the repair below cannot resurrect them:
      `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" prune-expired`
+   - Missed reminders: `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" missed`. Each `missed key=… due=… prompt=…` line is a one-shot that never fired (Claude Code was closed or busy at its time). Inside active hours (step 2's window), tell the user: one short line each, in their language, on the channel the reminder was meant for (e.g. "Recordatorio perdido: <what>, debía salir a las <due>"; don't run its task yourself, offer to), then `writeback.sh missed --ack <key>` so it is never repeated. Outside active hours leave them unacknowledged — the first beat inside the window reports them.
    - Call `CronList` and pipe its FULL output to:
      `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" audit`
      (mechanical diff, by task id, of either CronList shape: refreshes `lastSeenAlive`, relinks survivors, prints `orphan key=…` / `blocked key=…` lines and an `audit: alive=K/N …` summary; exit 4 = unparseable CronList or blank input — stop, surface it, do not create anything).

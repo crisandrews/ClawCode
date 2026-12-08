@@ -32,6 +32,17 @@ fallback_warn() {
   exit 0
 }
 
+# SessionStart payload (JSON on stdin): only `.source` is used — startup,
+# resume, clear or compact. Never wait on an interactive terminal.
+HOOK_INPUT=""
+if [[ ! -t 0 ]]; then
+  HOOK_INPUT=$(cat 2>/dev/null || true)
+fi
+SESSION_SOURCE=""
+if [[ -n "$HOOK_INPUT" ]] && command -v jq >/dev/null 2>&1; then
+  SESSION_SOURCE=$(printf '%s' "$HOOK_INPUT" | jq -r '.source // empty' 2>/dev/null || true)
+fi
+
 # --- 0. SESSION BANNER (every session, English, additive) ---
 # Emits a 4-line header so the agent knows which ClawCode version it is
 # running and where to find docs / issues. Version is read at runtime
@@ -116,6 +127,29 @@ if [[ -n "$PRUNE_OUT" ]]; then
   if [[ -n "$SUSPECT_LINES" ]]; then
     echo "[clawcode] Date-shaped reminders that look already expired (NOT auto-removed — verify with the user, then /agent:crons delete <key>):"
     printf '%s\n' "$SUSPECT_LINES" | sed 's/^/  /'
+  fi
+fi
+
+# --- 4c. MISSED ONE-SHOT REMINDERS (best-effort, independent of the envelope) ---
+# prune-expired retires a one-shot whose time passed without firing as
+# "missed" (hooks/cron-fired.sh stamps firedAt when Claude Code submits a
+# reminder's prompt; Claude Code never catches up a one-shot that came due
+# while it was closed). They are shown here until the user has been told
+# (`writeback.sh missed --ack`). Skipped after /clear and compaction: the same
+# Claude Code process may still be holding a prompt that came due while it
+# was busy, and the heartbeat reports whatever is still missed later. At
+# startup/resume nothing can still be queued, so no grace period applies.
+if [[ "$SESSION_SOURCE" != "clear" && "$SESSION_SOURCE" != "compact" ]]; then
+  MISSED_LINES=$(bash "$WRITEBACK" missed --grace 0 2>/dev/null | grep '^missed key=' || true)
+  if [[ -n "$MISSED_LINES" ]]; then
+    cat <<MISSED
+=== CLAWCODE MISSED REMINDERS ===
+These one-shot reminders never fired — Claude Code was not running (or was busy) at their time — and were taken off the schedule; nothing will send them later:
+$(printf '%s\n' "$MISSED_LINES" | sed 's/^/  /')
+Tell the user about each one now, in their language, on the channel the reminder was meant for when its prompt names one (for example: "Recordatorio perdido: <what>, debía salir el <due>"). If a reminder asked you to do something (send a message, run a task), do NOT do it on your own: say it did not run and offer to do it now. Outside the user's active hours (heartbeat.activeHours in agent-config.json) leave them for the heartbeat, which reports them inside the window. After telling the user, acknowledge each one so it is not reported again:
+  bash "$WRITEBACK" missed --ack <key>
+
+MISSED
   fi
 fi
 

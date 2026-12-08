@@ -173,6 +173,41 @@ def _sched_ok($r; $e):
     elif ($words != $c) and ($s | test("^(Every |Weekdays at )"; "i")) then false
     else true end;
 def compatible($r; $e): ($r.recurring == $e.recurring) and _sched_ok($r; $e) and _prompt_ok($r; $e);
+# --- fired / missed one-shots (mark-fired, prune-expired, missed) ---
+# A one-shot is due once its targetEpoch is at most 180 s away: Claude Code
+# runs one-shots set for :00 or :30 up to 90 s early. Entries without a
+# targetEpoch (created before it existed) cannot be checked and count as due.
+def _due($now): ((.targetEpoch // null) == null) or (.targetEpoch <= ($now + 180));
+# The registry entry a submitted prompt fired, or null. Candidates: unfired,
+# unpaused one-shots whose prompt equals the submitted one (whitespace-
+# insensitive). Preference: an active entry that is due (the most recent
+# one when several share the prompt), then an active entry without a
+# targetEpoch, then one prune-expired already retired as missed (it came due
+# while the REPL was busy and ran afterwards).
+def _fired_pick($p; $now):
+  [.entries[]
+   | select(.recurring == false and (.paused != true) and ((.firedAt // null) == null)
+            and (((.prompt // "") | _ws) == $p))] as $c
+  | (([$c[] | select(.tombstone == null and (.targetEpoch // null) != null and _due($now))] | sort_by(.targetEpoch) | last)
+     // ([$c[] | select(.tombstone == null and (.targetEpoch // null) == null)] | first)
+     // ([$c[] | select(.tombstone != null and .tombstoneReason == "missed" and _due($now))] | sort_by(.targetEpoch) | last))
+  | if . == null then null else .key end;
+# Missed one-shots the user has not been told about: retired as missed, not
+# fired late since, not acknowledged, due at least $grace seconds ago (a
+# prompt that came due while Claude was busy fires once it is idle, so a very
+# recent miss may still turn into a late fire), and missed within 7 days.
+def _missed_pending($now; $grace):
+  (.missedAt // null) != null and ((.firedAt // null) == null)
+  and ((.missedNotifiedAt // null) == null)
+  and ((.targetEpoch // 0) <= ($now - $grace))
+  and (($now - ((.missedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601?) // $now)) < 604800);
+def _late($secs):
+  ($secs | if . < 0 then 0 else . end | floor) as $s
+  | if $s < 3600 then "\(($s / 60) | floor)m"
+    elif $s < 86400 then "\(($s / 3600) | floor)h\((($s % 3600) / 60) | floor | tostring | if length < 2 then "0" + . else . end)m"
+    else "\(($s / 86400) | floor)d\((($s % 86400) / 3600) | floor)h" end;
+# One-line prompt excerpt for missed/report lines (double quotes become ” so the line stays parseable).
+def _excerpt: (.prompt // "") | _ws | gsub("\""; "\u201d") | if length > 100 then .[:99] + "\u2026" else . end;
 '
 
 # Parse stdin (CronList output) into {rows, notes, bad, empty} JSON.
@@ -236,6 +271,7 @@ _write_fresh_registry() {
   "version": 1,
   "updatedAt": "$now",
   "migration": { "openclawOffered": false, "openclawAnsweredAt": null },
+  "firedTracking": { "since": "$now" },
   "entries": [
     {
       "key": "heartbeat-default",
@@ -315,11 +351,32 @@ _add_default_if_missing() {
 
 # ------------------- subcommands -------------------
 
+# Fire tracking: hooks/cron-fired.sh (UserPromptSubmit) stamps firedAt on a
+# one-shot when Claude Code submits its prompt. .firedTracking.since records
+# when this registry started being tracked that way (the first SessionStart
+# that ran this version): one-shots due before it carry no evidence either
+# way, so prune-expired keeps retiring those silently instead of reporting
+# every one of them as missed after an upgrade. Caller holds the lock and has
+# a valid registry.
+_ensure_fired_tracking() {
+  if jq -e '(.firedTracking.since // null) != null' "$REGISTRY" >/dev/null 2>&1; then
+    return 0
+  fi
+  local now updated
+  now=$(iso_now)
+  updated=$(jq --arg now "$now" '.firedTracking = {since: $now} | .updatedAt = $now' "$REGISTRY" 2>/dev/null || true)
+  if [[ -n "$updated" ]] && printf '%s' "$updated" \
+      | jq -e '.version == 1 and (.entries | type == "array")' >/dev/null 2>&1; then
+    printf '%s\n' "$updated" | write_atomic
+  fi
+}
+
 cmd_seed_defaults() {
   acquire_lock
   _ensure_registry
   _add_default_if_missing "heartbeat-default" "*/30 * * * *" "Run /agent:heartbeat" "default-heartbeat" "Default 30-min heartbeat"
   _add_default_if_missing "dreaming-default" "0 3 * * *" "Use the dream tool: dream(action=run)" "default-dreaming" "Default 3am dreaming"
+  _ensure_fired_tracking
 }
 
 cmd_upsert() {
@@ -903,44 +960,73 @@ cmd_recreate_args() {
 }
 
 cmd_prune_expired() {
-  # Tombstones one-shot entries whose explicit targetEpoch already passed,
-  # and reports (NEVER mutates) legacy date-shaped entries that look expired
-  # but predate the targetEpoch field. Shaped by the 2026-06-09 adversarial
-  # review: a 5-field cron carries no year, so date-math alone cannot safely
-  # decide expiry — only explicit creation-time metadata can. Without this,
-  # every SessionStart reconcile resurrects already-fired dated reminders
-  # (they next fire a full year later).
+  # Retires one-shot entries that are done, deciding only from explicit
+  # metadata — never from date heuristics — and reports (NEVER mutates)
+  # legacy date-shaped entries that look expired but predate the targetEpoch
+  # field. Shaped by the 2026-06-09 adversarial review: a 5-field cron
+  # carries no year, so date-math alone cannot safely decide expiry. Without
+  # this, every SessionStart reconcile resurrects already-fired dated
+  # reminders (they next fire a full year later).
+  #
+  # A one-shot is done when:
+  #   fired   — firedAt is set (hooks/cron-fired.sh saw Claude Code submit
+  #             its prompt; mark-fired normally retires it on the spot):
+  #             retired, "pruned key=… fired=<at>".
+  #   missed  — its targetEpoch passed, it never fired, and it came due
+  #             after fire tracking began (.firedTracking.since): retired
+  #             with tombstoneReason=missed and missedAt, "missed key=…".
+  #             Claude Code does not catch up a one-shot whose time passed
+  #             while it was closed, so these are reminders the user never
+  #             got; `missed` lists them until the user has been told.
+  #   expired — its targetEpoch passed but it came due before fire tracking
+  #             began (no evidence either way): retired as before,
+  #             "pruned key=…".
+  # All three are tombstoned, so no reconcile or repair can resurrect them.
   acquire_lock
-  [[ -f "$REGISTRY" ]] || { echo "prune-expired: pruned=0 suspects=0 (no registry)"; return 0; }
+  [[ -f "$REGISTRY" ]] || { echo "prune-expired: pruned=0 missed=0 suspects=0 (no registry)"; return 0; }
   if ! jq -e '.version == 1 and has("entries")' "$REGISTRY" >/dev/null 2>&1; then
     echo "prune-expired: registry invalid; skipped (next seed-defaults quarantines it)" >&2
     return 0
   fi
 
-  local now_epoch now_iso
+  local now_epoch now_iso since_epoch
   now_epoch=$(date +%s)
   now_iso=$(iso_now)
+  since_epoch=$(jq -r '(.firedTracking.since // empty) | fromdateiso8601? // empty' "$REGISTRY" 2>/dev/null || true)
+  [[ "$since_epoch" =~ ^[0-9]+$ ]] || since_epoch="null"
 
-  # --- 1. Epoch-based prune (authoritative, zero heuristics) ---
-  local pruned_keys
-  pruned_keys=$(jq -r --argjson now "$now_epoch" '
+  # --- 1. Done one-shots (authoritative, zero heuristics) ---
+  local plan
+  plan=$(jq -c --argjson now "$now_epoch" --argjson since "$since_epoch" '
     [ .entries[]
       | select(.paused == false and .tombstone == null and .recurring == false)
-      | select((.targetEpoch // null) != null and .targetEpoch < $now)
-      | .key
-    ] | .[]
+      | if (.firedAt // null) != null then {key, kind: "fired", firedAt}
+        elif (.targetEpoch // null) != null and .targetEpoch < $now then
+          if $since != null and .targetEpoch >= $since then {key, kind: "missed", targetEpoch}
+          else {key, kind: "expired"} end
+        else empty end
+    ]
   ' "$REGISTRY" 2>/dev/null || true)
 
-  local pruned_count=0
-  if [[ -n "$pruned_keys" ]]; then
+  local pruned_count=0 missed_count=0
+  if [[ -n "$plan" && "$plan" != "[]" ]]; then
     local updated
-    updated=$(jq --arg now "$now_iso" --argjson nowE "$now_epoch" '
+    updated=$(jq --argjson plan "$plan" --arg now "$now_iso" '
+      ($plan | map({(.key): .kind}) | add // {}) as $kinds |
       .entries |= map(
-        if .paused == false and .tombstone == null and .recurring == false
-           and ((.targetEpoch // null) != null) and .targetEpoch < $nowE then
-          .tombstone = $now
-          | .note = (((.note // "") | if . == "" then "" else . + " " end)
-                     + "[auto-pruned " + $now + ": one-shot targetEpoch passed]")
+        if .paused == false and .tombstone == null and .recurring == false and ($kinds[.key] // null) != null then
+          $kinds[.key] as $kind
+          | .tombstone = $now
+          | if $kind == "fired" then .tombstoneReason = "fired"
+            elif $kind == "missed" then
+              .tombstoneReason = "missed" | .missedAt = $now
+              | .note = (((.note // "") | if . == "" then "" else . + " " end)
+                         + "[missed " + $now + ": due " + (.targetEpoch | strflocaltime("%Y-%m-%d %H:%M")) + ", never fired]")
+            else
+              .tombstoneReason = "expired"
+              | .note = (((.note // "") | if . == "" then "" else . + " " end)
+                         + "[auto-pruned " + $now + ": one-shot targetEpoch passed]")
+            end
         else . end
       ) |
       .updatedAt = $now
@@ -951,11 +1037,16 @@ cmd_prune_expired() {
     if [[ -n "$updated" ]] && printf '%s' "$updated" \
         | jq -e '.version == 1 and (.entries | type == "array")' >/dev/null 2>&1; then
       printf '%s\n' "$updated" | write_atomic
-      while IFS= read -r _k; do
-        [[ -z "$_k" ]] && continue
-        pruned_count=$((pruned_count + 1))
-        echo "pruned key=$_k"
-      done <<< "$pruned_keys"
+      local line
+      while IFS= read -r line; do
+        case "$line" in
+          "missed key="*) missed_count=$((missed_count + 1)); echo "$line" ;;
+          "pruned key="*) pruned_count=$((pruned_count + 1)); echo "$line" ;;
+        esac
+      done < <(printf '%s' "$plan" | jq -r '.[]
+        | if .kind == "fired" then "pruned key=\(.key) fired=\(.firedAt)"
+          elif .kind == "missed" then "missed key=\(.key) due=\"\(.targetEpoch | strflocaltime("%Y-%m-%d %H:%M"))\""
+          else "pruned key=\(.key)" end')
     else
       log_error "prune-expired: transform produced invalid registry; write aborted"
       echo "prune-expired: transform failed; registry left untouched" >&2
@@ -1008,7 +1099,139 @@ cmd_prune_expired() {
     done < <(jq -c '.entries[] | select(.paused == false and .tombstone == null and ((.targetEpoch // null) == null))' "$REGISTRY" 2>/dev/null || true)
   fi
 
-  echo "prune-expired: pruned=$pruned_count suspects=$suspect_count"
+  echo "prune-expired: pruned=$pruned_count missed=$missed_count suspects=$suspect_count"
+}
+
+cmd_mark_fired() {
+  # Records that a scheduled one-shot fired. stdin: a UserPromptSubmit hook
+  # payload ({"prompt": …}); hooks/cron-fired.sh pipes every submitted prompt
+  # here, and Claude Code submits a scheduled task's prompt as a turn when it
+  # fires (UserPromptSubmit runs for those turns too). When the prompt equals
+  # an unfired one-shot that is due (see _fired_pick), that entry gets
+  # firedAt and is retired on the spot (tombstoneReason=fired) — Claude Code
+  # deletes a one-shot after it runs, so nothing may re-create it. An entry
+  # prune-expired had already retired as missed is marked fired late instead
+  # (tombstoneReason=fired-late), which takes it off the missed list.
+  # The common case (an ordinary prompt) is decided without the lock and
+  # writes nothing. stdout: "fired key=<key>" or nothing. Always exit 0
+  # unless the arguments are wrong.
+  [[ $# -eq 0 ]] || { echo "mark-fired: takes no flags (payload on stdin)" >&2; exit 2; }
+  [[ -f "$REGISTRY" ]] || return 0
+  local payload now_epoch now_iso key
+  payload=$(cat)
+  [[ -n "${payload//[[:space:]]/}" ]] || return 0
+  now_epoch=$(date +%s)
+  key=$(printf '%s' "$payload" | jq -r --slurpfile reg "$REGISTRY" --argjson now "$now_epoch" "$JQ_CRONLIB"'
+    (if (.prompt | type) == "string" then (.prompt | _ws) else "" end) as $p
+    | if $p == "" then empty else ($reg[0] | _fired_pick($p; $now) // empty) end
+  ' 2>/dev/null || true)
+  [[ -n "$key" ]] || return 0
+
+  acquire_lock
+  now_iso=$(iso_now)
+  local updated
+  updated=$(printf '%s' "$payload" | jq --slurpfile reg "$REGISTRY" --argjson now "$now_epoch" --arg nowIso "$now_iso" "$JQ_CRONLIB"'
+    (.prompt | _ws) as $p
+    | $reg[0]
+    | _fired_pick($p; $now) as $k
+    | if $k == null then . + {_fired: null}
+      else
+        .entries |= map(
+          if .key == $k then
+            .firedAt = $nowIso
+            | if .tombstone == null then .tombstone = $nowIso | .tombstoneReason = "fired"
+              else .tombstoneReason = "fired-late" end
+          else . end)
+        | .updatedAt = $nowIso
+        | ._fired = $k
+      end
+  ' 2>/dev/null || true)
+  if [[ -z "$updated" ]] || ! printf '%s' "$updated" \
+      | jq -e '.version == 1 and (.entries | type == "array") and has("_fired")' >/dev/null 2>&1; then
+    log_error "mark-fired: transform produced invalid registry; write aborted"
+    return 0
+  fi
+  key=$(printf '%s' "$updated" | jq -r '._fired // empty')
+  [[ -n "$key" ]] || return 0
+  printf '%s' "$updated" | jq 'del(._fired)' | write_atomic
+  echo "fired key=$key"
+}
+
+cmd_missed() {
+  # One-shot reminders that never fired (prune-expired retired them as
+  # missed) and that the user has not been told about yet.
+  #   missed [--grace <sec>]   list them: "missed key=… due=\"YYYY-MM-DD HH:MM\"
+  #                            late=<…> prompt=\"<excerpt>\"" lines, then
+  #                            "missed: pending=N". Read-only.
+  #   missed --ack <key> …     record that the user was told (repeatable).
+  #   missed --ack-all         acknowledge everything the listing shows.
+  # --grace (default 900 s) hides reminders due less than that long ago: a
+  # prompt that comes due while Claude is busy fires once it is idle, and
+  # that late fire takes it off this list. The SessionStart hook passes
+  # --grace 0 at startup/resume, when no earlier prompt can still be queued.
+  # Reminders missed more than 7 days ago are no longer listed.
+  local grace=900 ack_all=0 ack_keys=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --grace) grace="${2:-}"; shift 2;;
+      --ack) ack_keys="$ack_keys${2:-}"$'\n'; shift 2;;
+      --ack-all) ack_all=1; shift;;
+      *) echo "missed: unknown flag $1" >&2; exit 2;;
+    esac
+  done
+  [[ "$grace" =~ ^[0-9]+$ ]] || { echo "missed: --grace must be a number of seconds" >&2; exit 2; }
+  if [[ ! -f "$REGISTRY" ]]; then
+    echo "missed: pending=0"
+    return 0
+  fi
+  local now_epoch
+  now_epoch=$(date +%s)
+
+  if [[ $ack_all -eq 0 && -z "$ack_keys" ]]; then
+    jq -r --argjson now "$now_epoch" --argjson grace "$grace" "$JQ_CRONLIB"'
+      [.entries[] | select(_missed_pending($now; $grace))] as $p
+      | ($p | sort_by(.targetEpoch // 0)[]
+         | "missed key=\(.key) due=\"\((.targetEpoch // 0) | strflocaltime("%Y-%m-%d %H:%M"))\" late=\(_late($now - (.targetEpoch // $now))) prompt=\"\(_excerpt)\""),
+        "missed: pending=\($p | length)"
+    ' "$REGISTRY" 2>/dev/null || { echo "missed: registry unreadable" >&2; exit 1; }
+    return 0
+  fi
+
+  acquire_lock
+  local now_iso keys_json updated unknown
+  now_iso=$(iso_now)
+  keys_json=$(printf '%s' "$ack_keys" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+  unknown=$(jq -r --argjson now "$now_epoch" --argjson grace "$grace" --argjson keys "$keys_json" "$JQ_CRONLIB"'
+    [.entries[] | select(_missed_pending($now; $grace)) | .key] as $pending
+    | $keys[] | select(. as $k | ($pending | any(. == $k)) | not)
+  ' "$REGISTRY" 2>/dev/null || true)
+  updated=$(jq --argjson now "$now_epoch" --argjson grace "$grace" --argjson keys "$keys_json" \
+      --argjson all "$ack_all" --arg nowIso "$now_iso" "$JQ_CRONLIB"'
+    .entries |= map(
+      if _missed_pending($now; $grace) and ($all == 1 or (.key as $k | $keys | any(. == $k))) then
+        .missedNotifiedAt = $nowIso | ._acked = true
+      else . end)
+    | ([.entries[] | select(._acked == true) | .key]) as $acked
+    | .entries |= map(del(._acked))
+    | (if ($acked | length) > 0 then .updatedAt = $nowIso else . end)
+    | ._acked = $acked
+  ' "$REGISTRY" 2>/dev/null || true)
+  if [[ -z "$updated" ]] || ! printf '%s' "$updated" \
+      | jq -e '.version == 1 and (.entries | type == "array") and has("_acked")' >/dev/null 2>&1; then
+    log_error "missed: transform produced invalid registry; write aborted"
+    echo "missed: transform failed; registry left untouched" >&2
+    exit 1
+  fi
+  if [[ "$(printf '%s' "$updated" | jq '._acked | length')" != "0" ]]; then
+    printf '%s' "$updated" | jq 'del(._acked)' | write_atomic
+  fi
+  printf '%s' "$updated" | jq -r '._acked[] | "acked key=\(.)"'
+  if [[ -n "$unknown" ]]; then
+    printf '%s\n' "$unknown" | while IFS= read -r k; do
+      echo "missed: '$k' is not a pending missed reminder (already acknowledged, fired late, or unknown)" >&2
+    done
+    exit 1
+  fi
 }
 
 # ------------------- dispatch -------------------
@@ -1027,6 +1250,8 @@ case "$SUBCMD" in
   migration-mark) cmd_migration_mark "$@";;
   prune-expired)  cmd_prune_expired "$@";;
   recreate-args)  cmd_recreate_args "$@";;
+  mark-fired)     cmd_mark_fired "$@";;
+  missed)         cmd_missed "$@";;
   ""|-h|--help)
     cat <<USAGE
 writeback.sh — sole writer for memory/crons.json
@@ -1045,6 +1270,8 @@ Usage:
   writeback.sh migration-mark --value <imported|declined|auto-imported>
   writeback.sh prune-expired
   writeback.sh recreate-args --key <k>     (one JSON line: exact CronCreate args)
+  writeback.sh mark-fired < <UserPromptSubmit payload>   (hooks/cron-fired.sh)
+  writeback.sh missed [--grace <sec>] [--ack <k>]... [--ack-all]
 
 Env:
   CLAUDE_PROJECT_DIR  Root of the agent workspace (default: \$PWD).
