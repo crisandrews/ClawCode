@@ -33,6 +33,22 @@ import {
   legacyGlobalTrustExists,
   trustDirBase,
 } from "./scope/trust.ts";
+import {
+  COMPUTER_DEFAULTS,
+  cdpEndpointFromArgs,
+  computerPaths,
+  findMcpRegistration,
+  launchdJobState,
+  plistCdpPort,
+  probeCdp,
+  readPeekabooVersion,
+  readPlistXml,
+  tildify,
+  type CdpProbe,
+  type ComputerConfig,
+  type LaunchdJobState,
+  type PeekabooProbe,
+} from "./computer.ts";
 
 export type CheckStatus = "ok" | "warn" | "error" | "info" | "off";
 
@@ -762,6 +778,250 @@ export function checkJq(): DiagnosticCheck {
       hint: "install: brew install jq (macOS) or apt install jq (Linux)",
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Browser and Mac control (/agent:computer)
+// ---------------------------------------------------------------------------
+
+/** Injectable probes so tests never touch launchd, real ports or binaries. */
+export interface ComputerProbeDeps {
+  platform?: NodeJS.Platform;
+  home?: string;
+  /** Path of Claude Code's global config (.claude.json); default honors CLAUDE_CONFIG_DIR. */
+  claudeConfigFile?: string;
+  launchd?: (label: string) => LaunchdJobState;
+  cdp?: (port: number) => Promise<CdpProbe>;
+  peekaboo?: (bin: string) => PeekabooProbe;
+}
+
+const COMPUTER_MODES = new Set(["off", "integrated", "separate", "both"]);
+
+function computerMcpCheck(
+  workspace: string,
+  mcpName: string,
+  port: number,
+  configFile?: string
+): DiagnosticCheck {
+  const reg = findMcpRegistration(workspace, mcpName, { configFile });
+  const expected = `http://127.0.0.1:${port}`;
+  if (!reg) {
+    return {
+      id: "computer-mcp",
+      label: "Playwright MCP",
+      status: "error",
+      message: `"${mcpName}" not registered for this workspace`,
+      hint: "Rerun /agent:computer setup (registers it with --scope local), then /mcp",
+    };
+  }
+  const endpoint = cdpEndpointFromArgs(reg.args);
+  const pinned = reg.args.find((a) => a.startsWith("@playwright/mcp@"));
+  if (endpoint === expected) {
+    return {
+      id: "computer-mcp",
+      label: "Playwright MCP",
+      status: "ok",
+      message: `"${mcpName}" (${reg.scope}) → ${endpoint}${pinned ? ` · ${pinned}` : ""}`,
+    };
+  }
+  return {
+    id: "computer-mcp",
+    label: "Playwright MCP",
+    status: "warn",
+    message: `"${mcpName}" (${reg.scope}) points at ${endpoint ?? "no --cdp-endpoint"}, expected ${expected}`,
+    hint: "Rerun /agent:computer setup to re-register it, then /mcp",
+  };
+}
+
+/**
+ * Checks for the separate (option B) setup: LaunchAgent loaded, CDP reachable,
+ * Playwright MCP registered for this workspace, private Peekaboo binary and
+ * version. Collapses to a single row when nothing is set up, and to an info
+ * row for integrated-only mode (Claude in Chrome + computer use have no local
+ * state to verify). Read-only: never starts, loads or installs anything.
+ */
+export async function checkComputerControl(
+  workspace: string,
+  deps: ComputerProbeDeps = {}
+): Promise<DiagnosticCheck[]> {
+  const platform = deps.platform ?? process.platform;
+  let cfg: ComputerConfig | undefined;
+  try {
+    const raw = loadConfig(workspace).computer;
+    cfg = raw && typeof raw === "object" ? raw : undefined;
+  } catch {}
+  const mode = cfg?.mode && COMPUTER_MODES.has(cfg.mode) ? cfg.mode : undefined;
+
+  if (platform !== "darwin") {
+    return [
+      {
+        id: "computer",
+        label: "Computer control",
+        status: mode === "separate" || mode === "both" ? "warn" : "off",
+        message:
+          mode === "separate" || mode === "both"
+            ? `computer.mode=${mode} but the separate setup is macOS-only`
+            : "macOS only",
+      },
+    ];
+  }
+
+  const home = deps.home ?? os.homedir();
+  const paths = computerPaths(workspace, { slug: cfg?.slug, home });
+  const plistXml = readPlistXml(paths.plist);
+  const plistExists = plistXml !== undefined;
+  const peekabooExists = fs.existsSync(paths.peekabooBin);
+  const wantsSeparate = mode === "separate" || mode === "both";
+  const browserExpected = wantsSeparate && cfg?.browser?.enabled !== false;
+  const peekabooExpected = wantsSeparate && cfg?.peekaboo?.enabled !== false;
+
+  // The private Peekaboo is shared by every agent of this macOS user (and
+  // `disable` keeps it), so only this agent's own plist counts as evidence
+  // of an unrecorded setup.
+  if (!wantsSeparate && !plistExists) {
+    if (mode === "integrated") {
+      return [
+        {
+          id: "computer",
+          label: "Computer control",
+          status: "info",
+          message:
+            "integrated (Claude in Chrome + built-in computer use) — approvals are given in person; no local setup to check",
+        },
+      ];
+    }
+    return [
+      {
+        id: "computer",
+        label: "Computer control",
+        status: "off",
+        message: mode === "off" ? "disabled" : "not set up",
+        hint: "Run /agent:computer setup (macOS) to choose integrated, separate or both",
+      },
+    ];
+  }
+
+  const checks: DiagnosticCheck[] = [];
+  const unrecorded = !wantsSeparate
+    ? "found on disk but agent-config.json has no computer.mode=separate|both — rerun /agent:computer setup to adopt it (idempotent)"
+    : undefined;
+
+  if (browserExpected || plistExists) {
+    // 1. LaunchAgent
+    if (!plistExists) {
+      checks.push({
+        id: "computer-launchagent",
+        label: "Browser LaunchAgent",
+        status: "error",
+        message: `${paths.label}: plist missing (${tildify(paths.plist, home)})`,
+        hint: "Run /agent:computer setup to recreate it",
+      });
+    } else {
+      const job = (deps.launchd ?? launchdJobState)(paths.label);
+      if (job.loaded && job.running) {
+        checks.push({
+          id: "computer-launchagent",
+          label: "Browser LaunchAgent",
+          status: "ok",
+          message: `${paths.label} loaded, running${job.pid ? ` (pid ${job.pid})` : ""}`,
+        });
+      } else if (job.loaded) {
+        checks.push({
+          id: "computer-launchagent",
+          label: "Browser LaunchAgent",
+          status: "warn",
+          message: `${paths.label} loaded but Chrome is not running (quit by hand?)`,
+          hint: `launchctl kickstart gui/$(id -u)/${paths.label}`,
+        });
+      } else {
+        checks.push({
+          id: "computer-launchagent",
+          label: "Browser LaunchAgent",
+          status: "error",
+          message: `${paths.label} not loaded`,
+          hint: `launchctl bootstrap gui/$(id -u) "${paths.plist}" — or rerun /agent:computer setup`,
+        });
+      }
+    }
+
+    // 2. CDP
+    const port = cfg?.browser?.port ?? (plistXml ? plistCdpPort(plistXml) : undefined) ?? COMPUTER_DEFAULTS.port;
+    const cdp = await (deps.cdp ?? ((p: number) => probeCdp(p)))(port);
+    checks.push(
+      cdp.ok
+        ? {
+            id: "computer-cdp",
+            label: "Browser CDP",
+            status: "ok",
+            message: `${cdp.browser ?? "CDP"} on 127.0.0.1:${port}`,
+          }
+        : {
+            id: "computer-cdp",
+            label: "Browser CDP",
+            status: "error",
+            message: `not reachable on 127.0.0.1:${port} (${cdp.error ?? "no answer"})`,
+            hint: `curl -s http://127.0.0.1:${port}/json/version · restart: launchctl kickstart -k gui/$(id -u)/${paths.label}`,
+          }
+    );
+
+    // 3. Playwright MCP registration (registration only; the live connection
+    //    is visible in /mcp or `claude mcp get`). Skipped when the owner chose
+    //    scripts only (`browser.mcp: false`).
+    if (!(wantsSeparate && cfg?.browser?.mcp === false)) {
+      checks.push(
+        computerMcpCheck(workspace, cfg?.browser?.mcpName || COMPUTER_DEFAULTS.mcpName, port, deps.claudeConfigFile)
+      );
+    }
+  }
+
+  if (peekabooExpected || (!wantsSeparate && peekabooExists)) {
+    if (!peekabooExists) {
+      checks.push({
+        id: "computer-peekaboo",
+        label: "Peekaboo",
+        status: "error",
+        message: `private binary missing (${tildify(paths.peekabooBin, home)})`,
+        hint: "Rerun /agent:computer setup to reinstall it",
+      });
+    } else {
+      const want = cfg?.peekaboo?.version || COMPUTER_DEFAULTS.peekabooVersion;
+      const probe = (deps.peekaboo ?? ((b: string) => readPeekabooVersion(b)))(paths.peekabooBin);
+      if (!probe.ok) {
+        checks.push({
+          id: "computer-peekaboo",
+          label: "Peekaboo",
+          status: "error",
+          message: `${tildify(paths.peekabooBin, home)} does not run: ${probe.error ?? "unknown error"}`,
+          hint: "Rerun /agent:computer setup (reinstalls and restores the execute bit)",
+        });
+      } else if (probe.version !== want) {
+        checks.push({
+          id: "computer-peekaboo",
+          label: "Peekaboo",
+          status: "warn",
+          message: `private ${probe.version}, expected ${want} (${tildify(paths.peekabooBin, home)})`,
+          hint: "Rerun /agent:computer setup to pin the expected version",
+        });
+      } else {
+        checks.push({
+          id: "computer-peekaboo",
+          label: "Peekaboo",
+          status: "ok",
+          message: `${probe.version} (private, ${tildify(paths.peekabooBin, home)})`,
+        });
+      }
+    }
+  }
+
+  // Present on disk but never recorded (e.g. a hand-made setup): surface it
+  // once, on the first row, without hiding that row's own hint.
+  if (unrecorded && checks.length > 0) {
+    const first = checks[0];
+    if (first.status === "ok") first.status = "warn";
+    first.hint = first.hint ? `${first.hint} · ${unrecorded}` : unrecorded;
+  }
+
+  return checks;
 }
 
 // ---------------------------------------------------------------------------
@@ -1874,6 +2134,7 @@ export async function runDoctor(
   checks.push(checkDreaming(workspace));
   checks.push(checkCronRegistry(workspace));
   checks.push(checkJq());
+  checks.push(...(await checkComputerControl(workspace)));
   checks.push(checkScopePreEnforceAudit(workspace));
   checks.push(checkScopeBypasses(workspace));
   checks.push(checkScopeQuarantinePending(workspace));

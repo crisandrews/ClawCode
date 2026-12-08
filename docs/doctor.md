@@ -36,6 +36,11 @@ The skill is the preferred surface for humans. The MCP tool exists so WebChat, H
 | `scope-pre-enforce-audit` | Scope audit | Whether channel-derived content (logs from `memory.extraPaths`) has surfaced in shared memory ahead of any scope enforcement | `ok` (none found) / `warn` (signals present — see [channel-scope-compat.md](channel-scope-compat.md)) |
 | `scope-bypasses` | Scope bypasses | Always-present advisory: native `Read`/`Grep`/SQLite directos sobre channel logs no se filtran (intencional) | `info` |
 | `scope-quarantine-pending` | Scope quarantine | Counts archived snapshots under `~/.claude/agent/quarantine/` | `off` (none) / `info` (count + path) |
+| `computer` | Computer control | Single row when browser/Mac control is not set up, integrated-only, or the host is not macOS | `off` / `info` / `warn` (configured on non-macOS) |
+| `computer-launchagent` | Browser LaunchAgent | `com.clawcode.chrome-<slug>` plist present, loaded and running (`launchctl print`) | `ok` / `warn` (loaded, Chrome quit; or found but not recorded) / `error` |
+| `computer-cdp` | Browser CDP | `GET http://127.0.0.1:<port>/json/version` answers | `ok` / `error` |
+| `computer-mcp` | Playwright MCP | Registration for this workspace (local > project > user) points at the agent's CDP port | `ok` / `warn` (other endpoint) / `error` (missing) |
+| `computer-peekaboo` | Peekaboo | Private binary runs and reports the pinned version | `ok` / `warn` (other version) / `error` |
 
 ## Auto-fixes (safe only)
 

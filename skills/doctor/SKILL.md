@@ -7,7 +7,7 @@ argument-hint: [--fix]
 
 # Doctor
 
-Health check for this agent. Inspects config, identity, memory, SQLite index, QMD, crons, hooks, HTTP bridge, messaging plugins, and dreaming. When invoked with `--fix`, applies safe auto-repairs (create memory dir, sync index, delete stale BOOTSTRAP.md) before re-running checks.
+Health check for this agent. Inspects config, identity, memory, SQLite index, QMD, crons, hooks, HTTP bridge, messaging plugins, dreaming, and browser/Mac control (`/agent:computer`). When invoked with `--fix`, applies safe auto-repairs (create memory dir, sync index, delete stale BOOTSTRAP.md) before re-running checks.
 
 This is a CORE feature — always available. See `docs/doctor.md` for the full list of checks and auto-fixes.
 
