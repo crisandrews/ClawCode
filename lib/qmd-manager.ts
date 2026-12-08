@@ -17,6 +17,7 @@
  */
 
 import { spawn, spawnSync } from "child_process";
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import type { AgentConfig } from "./config.ts";
@@ -65,6 +66,12 @@ export interface QmdRefreshState {
   pendingEmbeddings?: number | null;
   /** Newest memory-file mtime (ms) covered by the last successful refresh. */
   indexedThroughMtimeMs?: number;
+  /**
+   * Path, size and mtime of every memory file the last successful refresh
+   * covered, hashed: a deleted or renamed file changes it without leaving a
+   * newer mtime behind.
+   */
+  indexedFingerprint?: string;
   collections?: QmdCollectionCheck[];
   collectionsCheckedAt?: string;
   repairs?: Array<{ at: string; name: string; from: string | null; to: string }>;
@@ -122,6 +129,8 @@ export class QmdManager {
   private debounceTimer: NodeJS.Timeout | null = null;
   private deferredTimer: NodeJS.Timeout | null = null;
   private periodicTimer: NodeJS.Timeout | null = null;
+  /** When this process took the refresh lock (ms), or null while it holds none. */
+  private lockStartedMs: number | null = null;
 
   constructor(pluginRoot: string, config: AgentConfig) {
     this.pluginRoot = pluginRoot;
@@ -351,6 +360,7 @@ export class QmdManager {
         resolve({ code: null, output: err instanceof Error ? err.message : String(err), timedOut: false });
         return;
       }
+      if (group && child.pid) this.recordLockChild(child.pid);
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
       let escalate: NodeJS.Timeout | null = null;
@@ -412,8 +422,26 @@ export class QmdManager {
 
   /** Newest mtime among the files the collections index (bounded scan). */
   newestMemoryMtimeMs(): number {
+    return this.memorySnapshot().newest;
+  }
+
+  /**
+   * The files the collections index (bounded scan): their newest mtime, and a
+   * fingerprint of every path, size and mtime. The fingerprint is what tells
+   * a refresh that memory changed: deleting or renaming a file leaves no
+   * newer mtime behind, yet qmd still holds the old document until `update`.
+   */
+  memorySnapshot(): { newest: number; fingerprint: string } {
     let newest = 0;
     let seen = 0;
+    const files: string[] = [];
+    const note = (full: string) => {
+      try {
+        const st = fs.statSync(full);
+        newest = Math.max(newest, st.mtimeMs);
+        files.push(`${full}\0${st.size}\0${st.mtimeMs}`);
+      } catch {}
+    };
     const visit = (dir: string, depth: number) => {
       if (seen > MAX_SCANNED_FILES || depth > 8) return;
       let entries: fs.Dirent[];
@@ -428,22 +456,16 @@ export class QmdManager {
         if (entry.isDirectory()) visit(full, depth + 1);
         else if (entry.isFile() && entry.name.endsWith(".md")) {
           seen++;
-          try {
-            newest = Math.max(newest, fs.statSync(full).mtimeMs);
-          } catch {}
+          note(full);
         }
       }
     };
     for (const spec of this.desiredCollections()) {
-      if (spec.mask === "MEMORY.md") {
-        try {
-          newest = Math.max(newest, fs.statSync(path.join(spec.path, "MEMORY.md")).mtimeMs);
-        } catch {}
-      } else {
-        visit(spec.path, 0);
-      }
+      if (spec.mask === "MEMORY.md") note(path.join(spec.path, "MEMORY.md"));
+      else visit(spec.path, 0);
     }
-    return newest;
+    const fingerprint = crypto.createHash("sha256").update(files.sort().join("\n")).digest("hex");
+    return { newest, fingerprint };
   }
 
   /** Cross-process lock so two sessions on one workspace never index at once. */
@@ -453,20 +475,29 @@ export class QmdManager {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         fs.mkdirSync(lock);
+        this.lockStartedMs = Date.now();
         try {
-          fs.writeFileSync(path.join(lock, "owner"), `${process.pid} ${Date.now()}\n`);
+          fs.writeFileSync(path.join(lock, "owner"), `${process.pid} ${this.lockStartedMs}\n`);
         } catch {}
         return true;
       } catch {
         let stale = false;
         try {
-          const [pid, started] = fs.readFileSync(path.join(lock, "owner"), "utf-8").trim().split(/\s+/).map(Number);
-          let alive = true;
-          try {
-            process.kill(pid, 0);
-          } catch (err) {
-            alive = (err as NodeJS.ErrnoException).code === "EPERM";
-          }
+          // "<server pid> <started ms> [<qmd process group>]": the lock is in
+          // use while its server runs, or while the qmd run it started does —
+          // a server that exits mid-run (its session closed) leaves that run
+          // going, and starting a second one next to it would have two
+          // indexers writing qmd's database at once.
+          const [pid, started, group] = fs.readFileSync(path.join(lock, "owner"), "utf-8").trim().split(/\s+/).map(Number);
+          const exists = (target: number) => {
+            try {
+              process.kill(target, 0);
+              return true;
+            } catch (err) {
+              return (err as NodeJS.ErrnoException).code === "EPERM";
+            }
+          };
+          const alive = exists(pid) || (Number.isInteger(group) && group > 1 && exists(-group));
           stale = !alive || !Number.isFinite(started) || Date.now() - started > maxAge;
         } catch {
           try {
@@ -486,7 +517,30 @@ export class QmdManager {
     return false;
   }
 
+  /** Whether the refresh lock on disk is still the one this process took. */
+  private ownsLock(): boolean {
+    if (this.lockStartedMs === null) return false;
+    try {
+      const [pid, started] = fs.readFileSync(path.join(this.qmdHome, LOCK_DIR, "owner"), "utf-8").trim().split(/\s+/).map(Number);
+      return pid === process.pid && started === this.lockStartedMs;
+    } catch {
+      return true; // no readable owner: nobody has taken it over (they would have written one)
+    }
+  }
+
+  /** Note the qmd process group now running in the refresh lock (see acquireLock). */
+  private recordLockChild(group: number): void {
+    if (!this.ownsLock()) return;
+    try {
+      fs.writeFileSync(path.join(this.qmdHome, LOCK_DIR, "owner"), `${process.pid} ${this.lockStartedMs} ${group}\n`);
+    } catch {}
+  }
+
+  /** Remove the refresh lock — only if it is still ours (another server may have taken over a stale one). */
   private releaseLock(): void {
+    const ours = this.ownsLock();
+    this.lockStartedMs = null;
+    if (!ours) return;
     try {
       fs.rmSync(path.join(this.qmdHome, LOCK_DIR), { recursive: true, force: true });
     } catch {}
@@ -511,10 +565,10 @@ export class QmdManager {
       this.scheduleDeferred(this.refreshIntervalMs - elapsed);
       return Promise.resolve({ ran: false, skipped: "throttled" });
     }
-    const newest = this.newestMemoryMtimeMs();
+    const { newest, fingerprint } = this.memorySnapshot();
     const pending = typeof state.pendingEmbeddings === "number" && state.pendingEmbeddings > 0;
     const failed = !!state.lastError;
-    const covered = typeof state.indexedThroughMtimeMs === "number" && newest <= state.indexedThroughMtimeMs;
+    const covered = state.indexedFingerprint === fingerprint;
     if (!opts.force && state.lastSuccessAt && covered && !pending && !failed) {
       return Promise.resolve({ ran: false, skipped: "unchanged" });
     }
@@ -544,7 +598,7 @@ export class QmdManager {
           lastDurationMs: Date.now() - started,
           lastError: error,
           pendingEmbeddings: pendingAfter,
-          ...(error ? {} : { lastSuccessAt: finished, indexedThroughMtimeMs: newest }),
+          ...(error ? {} : { lastSuccessAt: finished, indexedThroughMtimeMs: newest, indexedFingerprint: fingerprint }),
         }));
         result = { ran: true, ok: !error, ...(error ? { error } : {}), pendingEmbeddings: pendingAfter };
       } catch (err) {

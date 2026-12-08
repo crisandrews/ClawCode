@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -214,6 +215,78 @@ test("concurrent refresh requests share one run; a held lock is respected", asyn
   assert.equal((await other.refresh({ force: true })).ran, true);
 });
 
+test("deleting or renaming a memory file counts as a change, not as unchanged memory", async (t) => {
+  const f = fixture(t, { update: { interval: "10s" } });
+  const mgr = f.manager();
+  mgr.initialize();
+  const newest = path.join(f.ws, "memory", "2026-01-06.md");
+  fs.writeFileSync(newest, "# Log\n\n- second made-up entry\n");
+  assert.equal((await mgr.refresh({ force: true })).ok, true);
+  const stateFile = path.join(f.ws, ".qmd", "refresh-state.json");
+  const elapse = () => {
+    const s = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    s.lastAttemptAt = new Date(Date.now() - 60_000).toISOString();
+    fs.writeFileSync(stateFile, JSON.stringify(s));
+  };
+  const updates = () => f.commands().filter((c) => c === "update").length;
+  const before = updates();
+  elapse();
+  assert.equal((await f.manager().refresh()).skipped, "unchanged");
+
+  // Renamed: same text and mtime under a new path — qmd still has the old one.
+  const renamed = path.join(f.ws, "memory", "2026-01-06-renamed.md");
+  fs.renameSync(newest, renamed);
+  elapse();
+  assert.equal((await f.manager().refresh()).ran, true);
+  assert.equal(updates(), before + 1);
+  elapse();
+  assert.equal((await f.manager().refresh()).skipped, "unchanged");
+
+  // Deleted: the newest mtime only goes back, yet the index must drop the file.
+  fs.rmSync(renamed);
+  elapse();
+  assert.equal((await f.manager().refresh()).ran, true);
+  assert.equal(updates(), before + 2);
+});
+
+test("a qmd run outlives its server: the refresh lock stays held until that run ends", { timeout: 30_000, skip: process.platform === "win32" }, async (t) => {
+  const f = fixture(t);
+  const mgr = f.manager();
+  mgr.initialize();
+  // While a refresh runs, the lock names the qmd process group next to the server.
+  process.env.FAKE_QMD_SLEEP = "0.5";
+  const running = mgr.refresh({ force: true });
+  const owner = path.join(f.ws, ".qmd", "refresh.lock", "owner");
+  let fields: number[] = [];
+  for (let i = 0; i < 40 && fields.length < 3; i++) {
+    await delay(25);
+    try {
+      fields = fs.readFileSync(owner, "utf8").trim().split(/\s+/).map(Number);
+    } catch {}
+  }
+  assert.equal(fields[0], process.pid);
+  assert.ok(fields[2] > 1, "the qmd process group is recorded in the lock");
+  assert.equal((await running).ok, true);
+  assert.equal(fs.existsSync(owner), false, "lock released after the run");
+  delete process.env.FAKE_QMD_SLEEP;
+
+  // A server that exited mid-run (its session closed): its pid is gone, the
+  // qmd process group it started is still working.
+  const orphan = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  const gone = new Promise((resolve) => orphan.once("exit", resolve));
+  t.after(() => {
+    try {
+      process.kill(-orphan.pid!, "SIGKILL");
+    } catch {}
+  });
+  fs.mkdirSync(path.dirname(owner), { recursive: true });
+  fs.writeFileSync(owner, `999999 ${Date.now()} ${orphan.pid}\n`);
+  assert.equal((await f.manager().refresh({ force: true })).skipped, "locked");
+  process.kill(-orphan.pid!, "SIGKILL");
+  await gone;
+  assert.equal((await f.manager().refresh({ force: true })).ran, true, "taken over once that run is gone");
+});
+
 test("a timed-out qmd run is killed with everything it started, so the refresh and its lock are released", { timeout: 30_000 }, async (t) => {
   const f = fixture(t, { update: { embedTimeoutMs: 300 } });
   const pidFile = path.join(f.root, "helper.pid");
@@ -271,8 +344,10 @@ test("auto-refresh picks up a new memory file without a restart", async (t) => {
   // Next change lands inside the 10 s window: deferred to its end, then run.
   fs.writeFileSync(path.join(f.ws, "memory", "2026-01-07.md"), "# Log\n\n- written mid-session\n");
   await until(2, "refresh after the memory change", 20_000);
-  const state = QmdManager.readState(f.ws);
-  assert.ok((state.indexedThroughMtimeMs ?? 0) >= fs.statSync(path.join(f.ws, "memory", "2026-01-07.md")).mtimeMs);
+  // The fake qmd logs a call when it starts; the state is written once the run ends.
+  const written = fs.statSync(path.join(f.ws, "memory", "2026-01-07.md")).mtimeMs;
+  for (let i = 0; i < 100 && (QmdManager.readState(f.ws).indexedThroughMtimeMs ?? 0) < written; i++) await delay(50);
+  assert.ok((QmdManager.readState(f.ws).indexedThroughMtimeMs ?? 0) >= written);
 });
 
 test("doctor --fix re-points collections and forces a refresh", async (t) => {

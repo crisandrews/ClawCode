@@ -80,8 +80,8 @@ Confirm with `/agent:doctor` — the QMD check should show ✅, the `memory` col
 
 qmd only returns what it has indexed: a new daily log is invisible to `qmd search` until `qmd update` re-indexes the collections, and invisible to `vsearch`/`query` until `qmd embed` has vectors for it. While the MCP server runs, ClawCode does both on its own:
 
-- shortly after startup, after memory files change (debounced by `update.debounceMs`, default 10 s), and on a periodic check every `update.interval` (default `5m`) that is a cheap no-op when nothing changed;
-- at most once per `update.interval` — a change inside the window is picked up when it ends — and never two at once (a lock in `.qmd/` also covers two sessions on one workspace);
+- shortly after startup, after memory files change (debounced by `update.debounceMs`, default 10 s), and on a periodic check every `update.interval` (default `5m`) that is a cheap no-op when nothing changed — "changed" covers files added, edited, renamed or deleted (the path, size and mtime of every indexed file are compared with the last successful refresh);
+- at most once per `update.interval` — a change inside the window is picked up when it ends — and never two at once (a lock in `.qmd/` also covers two sessions on one workspace, and stays held while a qmd run started by a session that has since closed is still working);
 - in the background: `qmd update` (2 min limit) then `qmd embed` (`update.embedTimeoutMs`, default 5 min; a timed-out embed resumes on the next refresh), so tool calls are never blocked. A run that hits its limit is stopped together with any process it started, so it can never hold the refresh open.
 
 The outcome is kept in `.qmd/refresh-state.json` and shown by `/agent:doctor` (`last refresh 4m ago`, pending embeddings, last error). `/agent:doctor --fix` forces a refresh. No heartbeat step or external script is needed.
