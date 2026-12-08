@@ -390,6 +390,11 @@ test("doctor shows the audit's age and never presents an old or failing audit as
   let check = checkCronRegistry(w.ws);
   assert.equal(check.status, "ok", check.message);
   assert.match(check.message, /last audit \S+ \(\d+s ago\): 5\/5 alive/);
+  // Same buckets as the SessionStart envelope: paused-then-deleted counts as deleted only.
+  w.upsert("paused-then-deleted", "0 6 * * *", "Made-up fixture reminder that was paused, then deleted");
+  assert.equal(w.wb(["pause", "--key", "paused-then-deleted"]).code, 0);
+  assert.equal(w.wb(["tombstone", "--key", "paused-then-deleted"]).code, 0);
+  assert.match(checkCronRegistry(w.ws).message, /^5 active · 1 paused · 1 tombstoned · last audit /);
 
   write((r) => { r.audit = { ...r.audit, at: iso(10 * 60_000), alive: 3, orphaned: 2, orphanKeys: ["daily-summary", "weekly-review"] }; });
   check = checkCronRegistry(w.ws);

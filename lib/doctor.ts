@@ -610,8 +610,10 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
     harnessTaskId?: string | null;
   }>;
 
+  // Disjoint buckets, counted like the SessionStart envelope: a paused entry
+  // that was later deleted is tombstoned, not paused.
   const active = entries.filter((e) => !e.tombstone && !e.paused).length;
-  const paused = entries.filter((e) => e.paused).length;
+  const paused = entries.filter((e) => e.paused && !e.tombstone).length;
   const tombstoned = entries.filter((e) => e.tombstone).length;
 
   // Stale tombstones: older than 30 days.
