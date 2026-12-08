@@ -422,14 +422,12 @@ test("doctor shows the audit's age and never presents an old or failing audit as
 
 // --- one-shots: fired vs missed ------------------------------------------------
 
-/** Workspace whose fire tracking began two hours ago (as if this version had been running since). */
-function tracked(t: TestContext) {
+type FireTracking = { firedTracking?: { since: string } };
+const isoSeconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+/** Workspace with helpers for one-shots, the UserPromptSubmit fire hook and SessionStart; fire tracking not started. */
+function oneShots(t: TestContext) {
   const w = workspace(t);
-  const file = path.join(w.ws, "memory", "crons.json");
-  const reg = w.registry() as Registry & { firedTracking?: { since: string } };
-  assert.ok(reg.firedTracking?.since, "seed-defaults starts fire tracking");
-  reg.firedTracking = { since: new Date(Date.now() - 2 * 3600_000).toISOString().replace(/\.\d{3}Z$/, "Z") };
-  fs.writeFileSync(file, JSON.stringify(reg, null, 2));
   const now = Math.floor(Date.now() / 1000);
   let minute = 0;
   const oneShot = (key: string, prompt: string, targetEpoch: number | null, id: string) => {
@@ -439,11 +437,26 @@ function tracked(t: TestContext) {
     const r = w.wb(args);
     assert.equal(r.code, 0, r.err);
   };
-  // What Claude Code hands a UserPromptSubmit hook when a scheduled task fires.
+  // What Claude Code hands a UserPromptSubmit hook for a typed prompt or a scheduled task that fires.
   const fire = (prompt: string) => w.run(FIRED, [], JSON.stringify({ session_id: "s", transcript_path: "/dev/null", cwd: w.ws, hook_event_name: "UserPromptSubmit", prompt }));
   const sessionStart = (source: string) => w.run(RECONCILE, [], JSON.stringify({ hook_event_name: "SessionStart", source }));
+  const trackingSince = () => (w.registry() as Registry & FireTracking).firedTracking?.since ?? null;
   for (const name of ["SOUL.md", "IDENTITY.md", "USER.md"]) fs.writeFileSync(path.join(w.ws, name), `# ${name}\nFixture.\n`);
-  return { ...w, now, oneShot, fire, sessionStart };
+  return { ...w, now, oneShot, fire, sessionStart, trackingSince };
+}
+
+/** Workspace whose fire tracking began two hours ago (the fire hook first ran then). */
+function tracked(t: TestContext) {
+  const w = oneShots(t);
+  assert.equal(w.trackingSince(), null, "seed-defaults does not start fire tracking");
+  const first = w.fire("first made-up prompt of a session that loaded the fire hook");
+  assert.equal(first.code, 0, first.err);
+  assert.ok(w.trackingSince(), "the first prompt the fire hook sees starts tracking");
+  const file = path.join(w.ws, "memory", "crons.json");
+  const reg = w.registry() as Registry & FireTracking;
+  reg.firedTracking = { since: isoSeconds(Date.now() - 2 * 3600_000) };
+  fs.writeFileSync(file, JSON.stringify(reg, null, 2));
+  return w;
 }
 
 test("a fired one-shot is retired by the UserPromptSubmit hook; one that never fired is reported as missed", (t) => {
@@ -558,10 +571,8 @@ test("mark-fired only takes a due, unfired one-shot with the same prompt", (t) =
 });
 
 test("one-shots due before fire tracking began are retired silently, as before", (t) => {
-  const w = workspace(t);
-  const now = Math.floor(Date.now() / 1000);
-  const r = w.wb(["upsert", "--key", "legacy", "--source", "ad-hoc", "--cron", "7 7 7 7 *", "--prompt", "Made-up legacy reminder", "--recurring", "false", "--target-epoch", String(now - 3600)]);
-  assert.equal(r.code, 0, r.err);
+  const w = oneShots(t);
+  w.oneShot("legacy", "Made-up legacy reminder", w.now - 3600, "c0000001");
   const prune = w.wb(["prune-expired"]);
   assert.match(prune.out, /^pruned key=legacy$/m);
   assert.match(prune.out, /^prune-expired: pruned=1 missed=0 suspects=0$/m);
@@ -571,14 +582,124 @@ test("one-shots due before fire tracking began are retired silently, as before",
   assert.equal(legacy.missedAt ?? null, null);
   assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed: pending=0$/m);
 
-  // An older registry without firedTracking gets it at the next session start, never backdated.
-  const file = path.join(w.ws, "memory", "crons.json");
-  const reg = JSON.parse(fs.readFileSync(file, "utf8"));
-  delete reg.firedTracking;
-  fs.writeFileSync(file, JSON.stringify(reg, null, 2));
+  // Tracking starts with the first prompt the hook sees, never backdated;
+  // a reminder due before that is still retired silently.
+  assert.equal(w.fire("made-up first prompt").code, 0);
+  const since = Date.parse(w.trackingSince()!);
+  assert.ok(Math.abs(since - Date.now()) < 120_000, "since = when the fire hook first ran");
+  w.oneShot("before-tracking", "Made-up reminder due before tracking began", w.now - 1800, "c0000002");
+  assert.match(w.wb(["prune-expired"]).out, /^prune-expired: pruned=1 missed=0 suspects=0$/m);
+  assert.equal(w.entry("before-tracking")!.tombstoneReason, "expired");
   assert.equal(w.wb(["seed-defaults"]).code, 0);
-  const since = Date.parse(JSON.parse(fs.readFileSync(file, "utf8")).firedTracking.since);
-  assert.ok(Math.abs(since - Date.now()) < 120_000, "since = the first session start of this version");
+  assert.equal(Date.parse(w.trackingSince()!), since, "seed-defaults never moves since");
+});
+
+test("a session that never loaded the fire hook reports nothing as missed (plugin updated under a running session)", (t) => {
+  // Claude Code registers hooks when a session starts. A session that was
+  // already running when the plugin files were replaced keeps firing its
+  // one-shots without the UserPromptSubmit hook (no firedAt), yet runs the
+  // new SessionStart script on /clear and compaction, and the heartbeat runs
+  // the new prune-expired/missed by hand. None of that may start tracking.
+  const w = oneShots(t);
+  const keys = ["inc-1", "inc-2", "inc-3", "inc-4", "inc-5", "inc-6"];
+  keys.forEach((key, i) => w.oneShot(key, `Made-up reminder ${i + 1} that fired in the old session`, w.now - (i + 1) * 1800, `d000000${i + 1}`));
+  const compact = w.sessionStart("compact");
+  assert.equal(compact.code, 0, compact.err);
+  assert.match(compact.out, /Pruned expired one-shot reminder\(s\)[^\n]*\n(  pruned key=inc-\d\n){6}/);
+  for (const source of ["clear", "compact"]) {
+    const start = w.sessionStart(source);
+    assert.equal(start.code, 0, start.err);
+    assert.doesNotMatch(start.out, /MISSED REMINDERS|missed key=/);
+  }
+  // The heartbeat's by-hand path (no CronList hook in that session either).
+  const prune = w.wb(["prune-expired"]);
+  assert.equal(prune.code, 0, prune.err);
+  assert.match(prune.out, /^prune-expired: pruned=0 missed=0 suspects=0$/m);
+  assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed: pending=0$/m);
+  for (const key of keys) {
+    const e = w.entry(key)!;
+    assert.equal(e.tombstoneReason, "expired", key);
+    assert.equal(e.missedAt ?? null, null, key);
+  }
+  assert.equal(w.trackingSince(), null, "nothing in a session without the fire hook starts tracking");
+
+  // After the restart the new session loads the hook: nothing is reported at
+  // startup, and its first prompt starts tracking.
+  const restart = w.sessionStart("startup");
+  assert.equal(restart.code, 0, restart.err);
+  assert.doesNotMatch(restart.out, /MISSED REMINDERS/);
+  assert.equal(checkCronRegistry(w.ws).message.includes("missed"), false);
+  assert.equal(w.trackingSince(), null);
+  const first = w.fire("made-up first prompt after the restart");
+  assert.equal(first.code, 0, first.err);
+  assert.equal(first.out, "", "the hook stays silent when it starts tracking");
+  assert.ok(w.trackingSince());
+});
+
+test("the first prompt the fire hook sees starts tracking; later prompts write nothing", (t) => {
+  const w = oneShots(t);
+  const file = path.join(w.ws, "memory", "crons.json");
+  assert.equal(w.trackingSince(), null, "a fresh registry has not started tracking");
+
+  // A payload without a prompt is not a UserPromptSubmit: it starts nothing.
+  for (const payload of [{ hook_event_name: "UserPromptSubmit" }, { prompt: null }, "not json"]) {
+    const r = w.run(FIRED, [], typeof payload === "string" ? payload : JSON.stringify(payload));
+    assert.equal(r.code, 0, r.err);
+  }
+  assert.equal(w.trackingSince(), null);
+
+  const before = w.registry();
+  const direct = w.wb(["mark-fired"], JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt: "made-up ordinary prompt" }));
+  assert.equal(direct.code, 0, direct.err);
+  assert.match(direct.out, /^tracking since=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/m);
+  const after = w.registry() as Registry & FireTracking;
+  assert.equal(after.firedTracking!.since, direct.out.match(/since=(\S+)/)![1]);
+  assert.deepEqual(after.entries, before.entries, "starting tracking touches no entry");
+
+  // From then on an ordinary prompt is a no-op: no write, no lock left behind.
+  const bytes = fs.readFileSync(file, "utf8");
+  for (const prompt of ["made-up second prompt", "made-up third prompt"]) assert.equal(w.fire(prompt).code, 0);
+  assert.equal(fs.readFileSync(file, "utf8"), bytes);
+  assert.equal(fs.existsSync(path.join(w.ws, "memory", ".crons-lock")), false);
+
+  // An unreadable since is treated as not started and replaced.
+  const reg = w.registry() as Registry & { firedTracking?: unknown };
+  reg.firedTracking = "garbage";
+  fs.writeFileSync(file, JSON.stringify(reg, null, 2));
+  assert.match(w.wb(["mark-fired"], JSON.stringify({ prompt: "made-up prompt" })).out, /^tracking since=/m);
+  assert.ok(Date.parse(w.trackingSince()!));
+
+  // When the first prompt the hook sees is a fire, it records both.
+  const w2 = oneShots(t);
+  w2.oneShot("due", "Made-up reminder due now", w2.now - 5, "e0000001");
+  const both = w2.wb(["mark-fired"], JSON.stringify({ prompt: "Made-up reminder due now" }));
+  assert.match(both.out, /^tracking since=\S+\nfired key=due$/m);
+  assert.equal(w2.entry("due")!.tombstoneReason, "fired");
+  assert.ok(w2.trackingSince());
+});
+
+test("once tracking has started, a reminder that comes due while Claude Code is closed is reported at the next start", (t) => {
+  const w = oneShots(t);
+  assert.equal(w.sessionStart("startup").code, 0);
+  assert.equal(w.fire("made-up prompt in a session that loaded the fire hook").code, 0);
+  const sinceEpoch = Date.parse(w.trackingSince()!) / 1000;
+  // Due a second after tracking began: one fires (the hook sees its prompt),
+  // the other comes due after Claude Code was closed.
+  w.oneShot("delivered", "Made-up reminder that fires", sinceEpoch + 1, "f0000001");
+  w.oneShot("lost", "Made-up reminder nobody was there to fire", sinceEpoch + 1, "f0000002");
+  const waitMs = (sinceEpoch + 2) * 1000 - Date.now(); // until both are strictly past due
+  if (waitMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  assert.equal(w.fire("Made-up reminder that fires").code, 0);
+  assert.equal(w.entry("delivered")!.tombstoneReason, "fired");
+
+  const start = w.sessionStart("startup");
+  assert.equal(start.code, 0, start.err);
+  assert.match(start.out, /=== CLAWCODE MISSED REMINDERS ===[\s\S]*missed key=lost due=/);
+  assert.doesNotMatch(start.out, /key=delivered/);
+  const lost = w.entry("lost")!;
+  assert.equal(lost.tombstoneReason, "missed");
+  assert.ok(lost.missedAt);
+  assert.match(checkCronRegistry(w.ws).message, /1 missed reminder\(s\) not yet reported \(lost\)/);
 });
 
 test("missed --ack-all acknowledges what the listing shows, and old misses age out", (t) => {

@@ -17,7 +17,7 @@ This is how the agent "wakes up as itself" every session. Without this hook, Cla
 
 **When:** Every submitted prompt — typed, from a messaging channel, or a scheduled task firing (Claude Code submits a cron's prompt as a turn).
 
-**What it does:** `hooks/cron-fired.sh` hands the prompt to `writeback.sh mark-fired`. When it is the prompt of a due one-shot reminder in `memory/crons.json`, the entry gets `firedAt` and is retired, so the plugin can tell a reminder that went out from one that never did (see [crons.md](crons.md#one-shot-fire-tracking-fired-vs-missed)). Silent (this event's output would be added to the conversation), never blocks a prompt, and writes nothing for ordinary prompts.
+**What it does:** `hooks/cron-fired.sh` hands the prompt to `writeback.sh mark-fired`. When it is the prompt of a due one-shot reminder in `memory/crons.json`, the entry gets `firedAt` and is retired, so the plugin can tell a reminder that went out from one that never did (see [crons.md](crons.md#one-shot-fire-tracking-fired-vs-missed)). The first prompt it sees also starts fire tracking (`firedTracking.since`): a session that was already running when the plugin was installed or updated does not run this hook until Claude Code restarts, so tracking — and missed-reminder reports — begin only once fires can actually be recorded. Silent (this event's output would be added to the conversation), never blocks a prompt, and writes nothing for ordinary prompts once tracking has started.
 
 ## PostToolUse (cron tools)
 

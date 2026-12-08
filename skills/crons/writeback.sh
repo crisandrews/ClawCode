@@ -206,6 +206,11 @@ def _sched_ok($r; $e):
     else true end;
 def compatible($r; $e): ($r.recurring == $e.recurring) and _sched_ok($r; $e) and _prompt_ok($r; $e);
 # --- fired / missed one-shots (mark-fired, prune-expired, missed) ---
+# When fire tracking began (.firedTracking.since, stamped by mark-fired the
+# first time hooks/cron-fired.sh runs), as epoch seconds; null while it has
+# not started (absent, or not a readable timestamp).
+def _tracking_since:
+  (.firedTracking | objects | .since | strings | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601?) // null;
 # A one-shot is due once its targetEpoch is at most 180 s away: Claude Code
 # runs one-shots set for :00 or :30 up to 90 s early. Entries without a
 # targetEpoch (created before it existed) cannot be checked and count as due.
@@ -346,7 +351,6 @@ _write_fresh_registry() {
   "version": 1,
   "updatedAt": "$now",
   "migration": { "openclawOffered": false, "openclawAnsweredAt": null },
-  "firedTracking": { "since": "$now" },
   "entries": [
     {
       "key": "heartbeat-default",
@@ -426,32 +430,16 @@ _add_default_if_missing() {
 
 # ------------------- subcommands -------------------
 
-# Fire tracking: hooks/cron-fired.sh (UserPromptSubmit) stamps firedAt on a
-# one-shot when Claude Code submits its prompt. .firedTracking.since records
-# when this registry started being tracked that way (the first SessionStart
-# that ran this version): one-shots due before it carry no evidence either
-# way, so prune-expired keeps retiring those silently instead of reporting
-# every one of them as missed after an upgrade. Caller holds the lock and has
-# a valid registry.
-_ensure_fired_tracking() {
-  if jq -e '(.firedTracking.since // null) != null' "$REGISTRY" >/dev/null 2>&1; then
-    return 0
-  fi
-  local now updated
-  now=$(iso_now)
-  updated=$(jq --arg now "$now" '.firedTracking = {since: $now} | .updatedAt = $now' "$REGISTRY" 2>/dev/null || true)
-  if [[ -n "$updated" ]] && printf '%s' "$updated" \
-      | jq -e '.version == 1 and (.entries | type == "array")' >/dev/null 2>&1; then
-    printf '%s\n' "$updated" | write_atomic
-  fi
-}
-
+# seed-defaults deliberately does not start fire tracking (.firedTracking):
+# it runs from the SessionStart hook, and a session that was already running
+# when the plugin was installed or updated runs the new SessionStart script
+# (on /clear or compaction) without the UserPromptSubmit hook that records
+# fires. Tracking starts in mark-fired, the first time that hook runs.
 cmd_seed_defaults() {
   acquire_lock
   _ensure_registry
   _add_default_if_missing "heartbeat-default" "*/30 * * * *" "Run /agent:heartbeat" "default-heartbeat" "Default 30-min heartbeat"
   _add_default_if_missing "dreaming-default" "0 3 * * *" "Use the dream tool: dream(action=run)" "default-dreaming" "Default 3am dreaming"
-  _ensure_fired_tracking
 }
 
 cmd_upsert() {
@@ -1068,14 +1056,15 @@ cmd_prune_expired() {
   #             its prompt; mark-fired normally retires it on the spot):
   #             retired, "pruned key=… fired=<at>".
   #   missed  — its targetEpoch passed, it never fired, and it came due
-  #             after fire tracking began (.firedTracking.since): retired
-  #             with tombstoneReason=missed and missedAt, "missed key=…".
+  #             after fire tracking began (.firedTracking.since, stamped
+  #             the first time hooks/cron-fired.sh ran): retired with
+  #             tombstoneReason=missed and missedAt, "missed key=…".
   #             Claude Code does not catch up a one-shot whose time passed
   #             while it was closed, so these are reminders the user never
   #             got; `missed` lists them until the user has been told.
   #   expired — its targetEpoch passed but it came due before fire tracking
-  #             began (no evidence either way): retired as before,
-  #             "pruned key=…".
+  #             began, or tracking has not begun (no evidence either way):
+  #             retired as before, "pruned key=…".
   # All three are tombstoned, so no reconcile or repair can resurrect them.
   #
   # --keep-ids <id,id,…>: task ids that are live in the harness right now
@@ -1105,7 +1094,7 @@ cmd_prune_expired() {
   local now_epoch now_iso since_epoch
   now_epoch=$(date +%s)
   now_iso=$(iso_now)
-  since_epoch=$(jq -r '(.firedTracking.since // empty) | fromdateiso8601? // empty' "$REGISTRY" 2>/dev/null || true)
+  since_epoch=$(jq -r "$JQ_CRONLIB"'_tracking_since // empty' "$REGISTRY" 2>/dev/null || true)
   [[ "$since_epoch" =~ ^[0-9]+$ ]] || since_epoch="null"
 
   # --- 1. Done one-shots (authoritative, zero heuristics) ---
@@ -1227,19 +1216,36 @@ cmd_mark_fired() {
   # deletes a one-shot after it runs, so nothing may re-create it. An entry
   # prune-expired had already retired as missed is marked fired late instead
   # (tombstoneReason=fired-late), which takes it off the missed list.
-  # The common case (an ordinary prompt) is decided without the lock and
-  # writes nothing. stdout: "fired key=<key>" or nothing. Always exit 0
+  #
+  # The first payload a registry sees also starts fire tracking: it stamps
+  # .firedTracking.since. Fires can only be recorded by a session that loaded
+  # hooks/cron-fired.sh, and Claude Code registers hooks when a session
+  # starts — a session already running when the plugin was installed or
+  # updated never runs this hook, yet runs the new SessionStart script on
+  # /clear or compaction. Its one-shots fire unrecorded, so tracking must not
+  # start there: prune-expired reports a one-shot as missed only when it came
+  # due after `since`, and retires the earlier ones silently as before.
+  #
+  # The common case (an ordinary prompt once tracking runs) is decided with
+  # one jq pass, without the lock, and writes nothing. stdout: "fired
+  # key=<key>" and/or "tracking since=<iso>", or nothing. Always exit 0
   # unless the arguments are wrong.
   [[ $# -eq 0 ]] || { echo "mark-fired: takes no flags (payload on stdin)" >&2; exit 2; }
   [[ -f "$REGISTRY" ]] || return 0
-  local payload now_epoch now_iso key
+  local payload now_epoch now_iso todo
   payload=$(cat)
   _is_blank "$payload" && return 0
   now_epoch=$(date +%s)
-  key=$(printf '%s' "$payload" | jq -r --slurpfile reg "$REGISTRY" --argjson now "$now_epoch" "$JQ_CRONLIB"'
-    .prompt as $raw | $reg[0] | _fired_pick($raw; $now) // empty
+  todo=$(printf '%s' "$payload" | jq -r --slurpfile reg "$REGISTRY" --argjson now "$now_epoch" "$JQ_CRONLIB"'
+    select((.prompt | type) == "string")
+    | .prompt as $raw
+    | $reg[0]
+    | select(type == "object" and .version == 1 and (.entries | type) == "array")
+    | [ (if _tracking_since == null then "start" else empty end),
+        (if _fired_pick($raw; $now) == null then empty else "fire" end) ]
+    | join(" ")
   ' 2>/dev/null || true)
-  [[ -n "$key" ]] || return 0
+  _is_blank "$todo" && return 0
 
   acquire_lock
   now_iso=$(iso_now)
@@ -1247,6 +1253,8 @@ cmd_mark_fired() {
   updated=$(printf '%s' "$payload" | jq --slurpfile reg "$REGISTRY" --argjson now "$now_epoch" --arg nowIso "$now_iso" "$JQ_CRONLIB"'
     .prompt as $raw
     | $reg[0]
+    | (_tracking_since == null) as $start
+    | if $start then .firedTracking = (((.firedTracking | objects) // {}) + {since: $nowIso}) else . end
     | _fired_pick($raw; $now) as $k
     | if $k == null then . + {_fired: null}
       else
@@ -1256,26 +1264,31 @@ cmd_mark_fired() {
             | if .tombstone == null then .tombstone = $nowIso | .tombstoneReason = "fired"
               else .tombstoneReason = "fired-late" end
           else . end)
-        | .updatedAt = $nowIso
         | ._fired = $k
       end
+    | ._started = $start
+    | if $start or $k != null then .updatedAt = $nowIso else . end
   ' 2>/dev/null || true)
   if [[ -z "$updated" ]] || ! printf '%s' "$updated" \
-      | jq -e '.version == 1 and (.entries | type == "array") and has("_fired")' >/dev/null 2>&1; then
+      | jq -e '.version == 1 and (.entries | type == "array") and has("_fired") and has("_started")' >/dev/null 2>&1; then
     log_error "mark-fired: transform produced invalid registry; write aborted"
     return 0
   fi
+  local key started
   key=$(printf '%s' "$updated" | jq -r '._fired // empty')
-  [[ -n "$key" ]] || return 0
+  started=$(printf '%s' "$updated" | jq -r '._started')
+  [[ -n "$key" || "$started" == "true" ]] || return 0
   local final
-  final=$(printf '%s' "$updated" | jq 'del(._fired)' 2>/dev/null || true)
+  final=$(printf '%s' "$updated" | jq 'del(._fired, ._started)' 2>/dev/null || true)
   if [[ -z "$final" ]] || ! printf '%s' "$final" \
       | jq -e '.version == 1 and (.entries | type == "array")' >/dev/null 2>&1; then
     log_error "mark-fired: final registry invalid; write aborted"
     return 0
   fi
   printf '%s\n' "$final" | write_atomic
-  echo "fired key=$key"
+  [[ "$started" == "true" ]] && echo "tracking since=$now_iso"
+  [[ -n "$key" ]] && echo "fired key=$key"
+  return 0
 }
 
 cmd_missed() {

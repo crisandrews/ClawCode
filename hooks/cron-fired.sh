@@ -10,6 +10,12 @@
 # a fired reminder from one whose time passed while Claude Code was closed —
 # it retired both silently. Now the second kind is reported as missed.
 #
+# The first prompt this hook hands over also starts fire tracking
+# (firedTracking.since in the registry). Claude Code registers hooks when a
+# session starts, so a session that was already running when the plugin was
+# installed or updated never runs this hook; tracking (and missed reports)
+# begin only once a session that loaded it sees a prompt.
+#
 # Contract (UserPromptSubmit):
 #   - SILENT: plain stdout of this event is added to Claude's context, so
 #     nothing is ever printed; writeback output goes to /dev/null.
