@@ -80,7 +80,7 @@ ensure_memory_dir() {
 # ("Scheduled tasks are turned off in this session…") is reported, not parsed
 # as a job. Anything else that is not blank is genuine drift.
 JQ_CRONLIB='
-def _ws: gsub("[\\s   ]+"; " ") | sub("^ "; "") | sub(" $"; "");
+def _ws: gsub("[\\s\u00a0\u2007\u202f]+"; " ") | sub("^ "; "") | sub(" $"; "");
 def _pad2: tostring | if length < 2 then "0" + . else . end;
 def cron_shaped:
   (_ws | split(" ")) as $f
@@ -135,10 +135,10 @@ def dehumanize:
          else (_days | index($c.when[6:]) | tostring) end) as $dow
       | "\($c.mm | tonumber) \($hour) * * \($dow)"
     else null end;
-def _jobre: "^(?<id>[0-9a-f]{8}) [—–-] (?<schedule>.+?) \\((?<kind>recurring|one-shot)\\)(?: \\[(?<tag>[^\\]]*)\\])?(?:, next run (?<next>.+?))?:(?: (?<prompt>.*))?$";
+def _jobre: "^(?<id>[0-9a-f]{8}) [\u2014\u2013-] (?<schedule>.+?) \\((?<kind>recurring|one-shot)\\)(?: \\[(?<tag>[^\\]]*)\\])?(?:, next run (?<next>.+?))?:(?: (?<prompt>.*))?$";
 def parse_cronlist:
   split("\n")
-  | map(sub("\r$"; "") | sub("[\\s  ]+$"; ""))
+  | map(sub("\r$"; "") | sub("[\\s\u00a0\u202f]+$"; ""))
   | map(select(test("\\S")))
   | reduce .[] as $line ({rows: [], notes: [], bad: [], empty: false};
       if ($line | test("^\\s*No scheduled jobs\\.?$")) then .empty = true
@@ -154,14 +154,14 @@ def parse_cronlist:
             tag: $m.tag,
             nextRun: $m.next,
             prompt: ($m.prompt // ""),
-            truncated: (($m.prompt // "") | endswith("…"))
+            truncated: (($m.prompt // "") | endswith("\u2026"))
           }] end
       end);
 # Relink compatibility between a live row and a registry entry (no id match).
 def _prompt_ok($r; $e):
   ($e.prompt // "" | _ws) as $full
   | ($r.prompt | _ws) as $shown
-  | if $r.truncated then ($full | startswith($shown | sub("…$"; "") | sub(" $"; "")))
+  | if $r.truncated then ($full | startswith($shown | sub("\u2026$"; "") | sub(" $"; "")))
     else $full == $shown end;
 def _sched_ok($r; $e):
   ($e.cron // "" | _ws) as $c

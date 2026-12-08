@@ -119,6 +119,21 @@ test("audit still parses the old CronList shape, durable jobs without a tag, and
   assert.equal(w.registry().audit.format, "cron");
 });
 
+test("a raw cron with a weekday list plus next run (rejected by 1.8.0) is matched by id, colons in the prompt included", (t) => {
+  const w = workspace(t);
+  assert.equal(w.wb(["set-alive", "--key", "heartbeat-default", "--harness-task-id", "2fff8a50"]).code, 0);
+  assert.equal(w.wb(["pause", "--key", "dreaming-default"]).code, 0);
+  w.upsert("twice-weekly", "0 14 * * 3,6", "Made-up twice-weekly fixture check: water the plants at 2:30 sharp", { id: "fba7b68a" });
+  const listing = [
+    "2fff8a50 — Every 30 minutes (recurring) [session-only], next run Nov 28 2:03pm: Run /agent:heartbeat",
+    "fba7b68a — 0 14 * * 3,6 (recurring) [session-only], next run Nov 28 2:30pm: Made-up twice-weekly fixture check: water the…",
+  ].join("\n");
+  const r = w.wb(["audit"], listing);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^audit: alive=2\/2 orphaned=0 relinked=0 blocked=0 unknown=0$/m);
+  assert.equal(w.registry().audit.format, "schedule-text");
+});
+
 test("audit relinks an entry whose id was never recorded, using the schedule in words and the cut prompt", (t) => {
   const w = workspace(t);
   assert.equal(w.wb(["pause", "--key", "dreaming-default"]).code, 0);
@@ -126,7 +141,7 @@ test("audit relinks an entry whose id was never recorded, using the schedule in 
   w.upsert("daily-summary", "0 21 * * *", "Daily summary task for the fixture notebook");
   w.upsert("breakfast", "0 8 * * *", "Daily summary task for the fixture breakfast");
   // Narrow no-break space before PM, as Intl.DateTimeFormat renders it.
-  const line = "d6a48f77 — Every day at 9:00 PM (recurring) [session-only], next run Nov 26 9:30pm: Daily summary task…";
+  const line = "d6a48f77 — Every day at 9:00\u202fPM (recurring) [session-only], next run Nov 26 9:30pm: Daily summary task…";
   const r = w.wb(["audit"], line);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /^relinked key=daily-summary id=d6a48f77$/m);
