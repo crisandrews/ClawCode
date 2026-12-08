@@ -1,5 +1,5 @@
 {
-  "description": "Agent lifecycle hooks \u2014 identity injection, cron reconcile, PostToolUse cron capture, one-shot fire tracking, memory flush, session summary.",
+  "description": "Agent lifecycle hooks \u2014 identity injection, cron reconcile, PostToolUse cron capture and CronList audit, one-shot fire tracking, memory flush, session summary.",
   "hooks": {
     "SessionStart": [
       {
@@ -75,11 +75,12 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "CronCreate|CronDelete",
+        "matcher": "CronCreate|CronDelete|CronList",
         "hooks": [
           {
             "type": "command",
-            "command": "bash ${CLAUDE_PLUGIN_ROOT}/hooks/cron-posttool.sh"
+            "command": "bash ${CLAUDE_PLUGIN_ROOT}/hooks/cron-posttool.sh",
+            "timeout": 30
           }
         ]
       },

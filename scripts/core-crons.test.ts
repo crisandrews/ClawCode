@@ -592,3 +592,111 @@ test("hooks.json runs the fire tracker on every submitted prompt", () => {
   const commands = (hooks.UserPromptSubmit ?? []).flatMap((g: any) => g.hooks.map((h: any) => h.command));
   assert.ok(commands.includes("bash ${CLAUDE_PLUGIN_ROOT}/hooks/cron-fired.sh"), JSON.stringify(commands));
 });
+
+// --- CronList: the PostToolUse hook audits it, the model only calls it ----------
+
+/** What a PostToolUse hook receives for CronList: the tool's structured result. */
+const cronListCall = (toolResponse: unknown) => ({
+  session_id: "s", transcript_path: "/dev/null", hook_event_name: "PostToolUse",
+  tool_name: "CronList", tool_input: {}, tool_response: toolResponse, tool_use_id: "toolu_fixture",
+});
+const job = (id: string, cron: string, prompt: string, extra: Record<string, unknown> = {}) =>
+  ({ id, cron, humanSchedule: cron, prompt, recurring: true, durable: false, nextFireAt: 1794413281332.27, ...extra });
+
+test("calling CronList is enough: the PostToolUse hook prunes, audits with full prompts and reports", (t) => {
+  const w = tracked(t);
+  assert.equal(w.wb(["set-alive", "--key", "heartbeat-default", "--harness-task-id", "2fff8a50"]).code, 0);
+  assert.equal(w.wb(["pause", "--key", "dreaming-default"]).code, 0);
+  const longPrompt = "Reminder: weekly review of X with the made-up checklist\nSecond line that the text listing never shows";
+  w.upsert("weekly-review", "17 10,15,21 * * *", longPrompt); // id never recorded: relinked by its full prompt
+  w.upsert("daily-summary", "0 21 * * *", "Daily summary task for the fixture notebook", { id: "d6a48f77" });
+  w.oneShot("never-fired", "Reminder: call the made-up bakery", w.now - 1800, "f2f2f2f2");
+
+  const r = w.posttool(cronListCall({ jobs: [
+    job("2fff8a50", "*/30 * * * *", "Run /agent:heartbeat", { humanSchedule: "Every 30 minutes" }),
+    job("fdcc4831", "17 10,15,21 * * *", longPrompt),
+  ] }));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out.trim().split("\n").length, 1, "one JSON line on stdout");
+  const out = JSON.parse(r.out);
+  assert.equal(out.hookSpecificOutput.hookEventName, "PostToolUse");
+  const ctx: string = out.hookSpecificOutput.additionalContext;
+  assert.match(ctx, /^\[clawcode\] CronList auto-audit .*do NOT pipe this listing/);
+  assert.match(ctx, /^relinked key=weekly-review id=fdcc4831$/m);
+  assert.match(ctx, /^orphan key=daily-summary cron="0 21 \* \* \*"$/m);
+  // The past-due one-shot was retired as missed BEFORE the audit, so it is not an orphan to re-create.
+  assert.doesNotMatch(ctx, /^orphan key=never-fired/m);
+  assert.match(ctx, /^audit: alive=2\/3 orphaned=1 relinked=1 blocked=0 unknown=0$/m);
+  assert.match(ctx, /^missed key=never-fired due="[^"]+" late=30m prompt="Reminder: call the made-up bakery"$/m);
+
+  const reg = w.registry();
+  assert.equal(reg.audit.format, "json");
+  assert.deepEqual(reg.audit.orphanKeys, ["daily-summary"]);
+  assert.equal(w.entry("weekly-review")!.harnessTaskId, "fdcc4831");
+  assert.equal(w.entry("heartbeat-default")!.lastSeenAlive, reg.audit.at);
+  assert.equal(w.entry("never-fired")!.tombstoneReason, "missed");
+
+  // Repair is unchanged: recreate-args gives the exact arguments for the orphan.
+  assert.deepEqual(JSON.parse(w.wb(["recreate-args", "--key", "daily-summary"]).out), { key: "daily-summary", cron: "0 21 * * *", prompt: "Daily summary task for the fixture notebook", recurring: true, durable: true });
+  // After the agent re-creates it, the next CronList is re-audited by the hook.
+  assert.equal(w.wb(["set-alive", "--key", "daily-summary", "--harness-task-id", "0a0a0a0a"]).code, 0);
+  const again = JSON.parse(w.posttool(cronListCall({ jobs: [
+    job("2fff8a50", "*/30 * * * *", "Run /agent:heartbeat"),
+    job("fdcc4831", "17 10,15,21 * * *", longPrompt),
+    job("0a0a0a0a", "0 21 * * *", "Daily summary task for the fixture notebook"),
+  ] })).out).hookSpecificOutput.additionalContext;
+  assert.match(again, /^audit: alive=3\/3 orphaned=0 relinked=0 blocked=0 unknown=0$/m);
+});
+
+test("the CronList hook also takes a text result, and reports what it cannot audit", (t) => {
+  const w = linkedToSample(t);
+  const text = JSON.parse(w.posttool(cronListCall(CURRENT_CRONLIST)).out).hookSpecificOutput.additionalContext;
+  assert.match(text, /^audit: alive=5\/5 orphaned=0 relinked=0 blocked=0 unknown=0$/m);
+  assert.equal(w.registry().audit.format, "schedule-text");
+  const empty = JSON.parse(w.posttool(cronListCall({ jobs: [] })).out).hookSpecificOutput.additionalContext;
+  assert.match(empty, /^audit: alive=0\/5 orphaned=5 /m);
+  assert.equal(w.registry().audit.format, "empty");
+
+  const before = w.registry();
+  for (const weird of [{ tasks: [] }, { jobs: [{ id: "abc", cron: "* * * * *" }] }]) {
+    const r = w.posttool(cronListCall(weird));
+    assert.equal(r.code, 0, "never blocks the tool call");
+    const ctx = JSON.parse(r.out).hookSpecificOutput.additionalContext;
+    assert.match(ctx, /auto-audit FAILED \(exit 4/);
+    assert.match(ctx, /unrecognized CronList (result|job)/);
+  }
+  const after = w.registry();
+  assert.deepEqual(after.entries, before.entries, "nothing persisted on drift");
+  assert.deepEqual(after.audit, before.audit);
+  assert.match(after.auditFailure.reason, /unparseable/);
+
+  const missing = JSON.parse(w.posttool({ ...cronListCall(null), tool_response: undefined }).out).hookSpecificOutput.additionalContext;
+  assert.match(missing, /auto-audit did not run/);
+  fs.rmSync(path.join(w.ws, "memory", "crons.json"));
+  const noRegistry = w.posttool(cronListCall({ jobs: [] }));
+  assert.equal(noRegistry.code, 0);
+  assert.equal(noRegistry.out, "", "before SessionStart seeds the registry there is nothing to audit");
+});
+
+test("audit and adopt-unknown read CronList's structured result losslessly", (t) => {
+  const w = workspace(t);
+  const prompt = "Made-up task with a long body\nthat CronList's text listing would cut after eighty columns, ending in an ellipsis";
+  const r = w.wb(["adopt-unknown"], JSON.stringify({ jobs: [job("c0c0c0c0", "45 7 * * 1-5", prompt, { humanSchedule: "Weekdays at 7:45 AM" })] }));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^adopted key=harness-c0c0c0c0 cron="45 7 \* \* 1-5"$/m);
+  assert.equal(w.entry("harness-c0c0c0c0")!.prompt, prompt, "full prompt, never a cut one");
+  const audit = w.wb(["audit"], JSON.stringify([job("c0c0c0c0", "45 7 * * 1-5", prompt)]));
+  assert.equal(audit.code, 0, audit.err);
+  assert.match(audit.out, /audit: alive=1\/3 orphaned=2 relinked=0 blocked=0 unknown=0/);
+  const drift = w.wb(["audit"], "{\"jobs\": [{\"id\": 7}]}");
+  assert.equal(drift.code, 4);
+  assert.match(drift.err, /harness shape drift/);
+});
+
+test("hooks.json sends CronList results to the cron PostToolUse hook", () => {
+  const hooks = JSON.parse(fs.readFileSync(path.join(repository, "hooks", "hooks.json"), "utf8")).hooks;
+  const group = (hooks.PostToolUse ?? []).find((g: any) => g.hooks.some((h: any) => h.command.includes("cron-posttool.sh")));
+  assert.ok(group, "cron-posttool.sh registered");
+  assert.ok(new RegExp(`^(${group.matcher})$`).test("CronList"));
+  assert.ok(["CronCreate", "CronDelete"].every((n) => new RegExp(`^(${group.matcher})$`).test(n)));
+});

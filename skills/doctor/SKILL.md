@@ -21,7 +21,7 @@ This is a CORE feature — always available. See `docs/doctor.md` for the full l
 
 ## How it works
 
-1. Refresh the cron audit FIRST — `CronList` → `writeback.sh audit` — so the registry's `.audit` state is current
+1. Refresh the cron audit FIRST — call `CronList`; the PostToolUse hook runs `writeback.sh audit` on it — so the registry's `.audit` state is current
 2. Call the MCP tool `agent_doctor` with `action='check'` (or `action='fix'` when the user passes `--fix`); its cron-registry check reads the `.audit` you just refreshed
 3. The tool returns a structured report; pass it through as-is (the tool already formats a card)
 4. Supplement with cron status rendered from the same `CronList` output — the MCP server cannot see Claude Code's cron state
@@ -43,13 +43,13 @@ The `agent_doctor` card reads the registry's persisted `.audit` offline. Refresh
 ToolSearch(query='select:CronList')
 ```
 
-Call `CronList()` and pipe its FULL output (verbatim, including a literal `No scheduled jobs.`) to the mechanical auditor:
+Call `CronList()`. ClawCode's PostToolUse hook audits the result by itself (retires fired/missed one-shots, runs the mechanical auditor, saves `.audit`) and adds a `[clawcode] CronList auto-audit` block next to the output — read it instead of piping the listing anywhere. Only if that block is missing (hooks not running), pipe the FULL output (verbatim, including a literal `No scheduled jobs.`) to the auditor yourself:
 
 ```bash
 printf '%s\n' "<full CronList output>" | bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" audit
 ```
 
-(Exit 4 = CronList output it could not parse, or blank input — remember it and report it as its own ⚠️ line in Step 4; the card will also show the audit as failing.) Keep the CronList output for Step 4.
+(`auto-audit FAILED` / exit 4 = CronList output it could not parse, or blank input — remember it and report it as its own ⚠️ line in Step 4; the card will also show the audit as failing.) Keep the CronList output and the audit block for Step 4.
 
 ### Step 3 — Run the MCP tool
 

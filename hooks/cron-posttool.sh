@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# cron-posttool.sh — PostToolUse hook for CronCreate and CronDelete.
+# cron-posttool.sh — PostToolUse hook for CronCreate, CronDelete and CronList.
 # Captures ad-hoc cron creations into the registry automatically; tombstones
-# deletes. Runs in strict guard mode:
+# deletes; and audits every CronList result against the registry so the model
+# never has to paste the listing into `writeback.sh audit` itself (see the
+# CronList section below). Runs in strict guard mode:
 #
 #   - Recursion guard (CronCreate ONLY): skip capture if memory/.reconciling
 #     is fresh (<10 min) — reconcile/import/resume replay registry crons and
@@ -38,9 +40,59 @@ PAYLOAD=$(cat 2>/dev/null || true)
 
 TOOL_NAME=$(printf '%s' "$PAYLOAD" | jq -r '.tool_name // empty' 2>/dev/null || true)
 case "$TOOL_NAME" in
-  CronCreate|CronDelete) ;;
+  CronCreate|CronDelete|CronList) ;;
   *) exit 0 ;;
 esac
+
+# --- CronList: retire done one-shots, audit, list missed reminders. ---
+# The tool's structured result ({"jobs": [...]}: raw cron, FULL prompt) goes
+# straight to `writeback.sh audit` (a text result, as older Claude Code
+# versions may send, is passed as text). Order matters: prune-expired first,
+# so a one-shot that fired or was missed is retired before the audit could
+# call it an orphan and a repair re-created it for next year. The summary is
+# returned to Claude as additionalContext next to the CronList output and is
+# persisted in memory/crons.json (.audit), so the heartbeat, /agent:crons
+# list, the reconcile envelope and /agent:doctor only call CronList and read
+# it. Any failure is reported in the same block so the caller can fall back
+# to piping the output by hand; nothing here ever blocks the tool call.
+if [[ "$TOOL_NAME" == "CronList" ]]; then
+  [[ -f "$REGISTRY" ]] || exit 0  # nothing to audit before SessionStart seeds the registry
+  LISTING=$(printf '%s' "$PAYLOAD" | jq -r '
+    .tool_response
+    | if type == "string" then .
+      elif type == "object" or type == "array" then tojson
+      else empty end' 2>/dev/null || true)
+  if [[ -z "$LISTING" ]]; then
+    CONTEXT="[clawcode] CronList auto-audit did not run: the hook received no CronList result. Pipe the FULL CronList output to: bash \"$WRITEBACK\" audit"
+  else
+    bash "$WRITEBACK" prune-expired >/dev/null 2>&1 || true
+    AUDIT_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/clawcode-audit.XXXXXX" 2>/dev/null || echo "")
+    if [[ -n "$AUDIT_ERR_FILE" ]]; then
+      AUDIT_OUT=$(printf '%s' "$LISTING" | bash "$WRITEBACK" audit 2>"$AUDIT_ERR_FILE")
+      AUDIT_CODE=$?
+      AUDIT_ERR=$(head -c 600 "$AUDIT_ERR_FILE" 2>/dev/null || true)
+      rm -f "$AUDIT_ERR_FILE" 2>/dev/null || true
+    else
+      AUDIT_OUT=$(printf '%s' "$LISTING" | bash "$WRITEBACK" audit 2>/dev/null)
+      AUDIT_CODE=$?
+      AUDIT_ERR=""
+    fi
+    MISSED_OUT=$(bash "$WRITEBACK" missed 2>/dev/null | grep '^missed key=' || true)
+    if [[ $AUDIT_CODE -eq 0 ]]; then
+      CONTEXT="[clawcode] CronList auto-audit (PostToolUse hook; already saved to memory/crons.json — do NOT pipe this listing to writeback.sh audit):"
+      CONTEXT="$CONTEXT"$'\n'"$AUDIT_OUT"
+    elif [[ $AUDIT_CODE -eq 4 ]]; then
+      CONTEXT="[clawcode] CronList auto-audit FAILED (exit 4, CronList shape not recognized; nothing was saved). Create nothing; report it to the user. writeback.sh said:"$'\n'"$AUDIT_ERR"
+    else
+      CONTEXT="[clawcode] CronList auto-audit did not complete (writeback.sh audit exit $AUDIT_CODE). Pipe the FULL CronList output to: bash \"$WRITEBACK\" audit"$'\n'"$AUDIT_ERR"
+    fi
+    if [[ -n "$MISSED_OUT" ]]; then
+      CONTEXT="$CONTEXT"$'\n'"Missed one-shot reminders (never fired; tell the user, then: bash \"$WRITEBACK\" missed --ack <key>):"$'\n'"$MISSED_OUT"
+    fi
+  fi
+  jq -nc --arg ctx "$CONTEXT" '{hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: $ctx}}' 2>/dev/null || true
+  exit 0
+fi
 
 # --- Recursion guard: suppress CronCreate capture during reconcile/import. ---
 if [[ "$TOOL_NAME" == "CronCreate" && -f "$RECONCILING_MARKER" ]]; then

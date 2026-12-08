@@ -79,6 +79,15 @@ ensure_memory_dir() {
 # entry whose id was never recorded (see cmd_audit). An optional header line
 # ("Scheduled tasks are turned off in this session…") is reported, not parsed
 # as a job. Anything else that is not blank is genuine drift.
+#
+# The structured result is accepted too: a PostToolUse hook receives CronList's
+# result as JSON, {"jobs": [{"id", "cron", "humanSchedule", "prompt",
+# "recurring", "durable", "nextFireAt"}, …]} (or a bare array of jobs), with
+# the raw cron and the FULL prompt — hooks/cron-posttool.sh pipes that here,
+# so the model no longer has to paste the text listing into `audit`. Input
+# whose first character is "{" or "[" is read as JSON; a job without a string
+# id, schedule or prompt (or any other shape) is drift, exactly like an
+# unparseable text line.
 JQ_CRONLIB='
 def _ws: gsub("[\\s\u00a0\u2007\u202f]+"; " ") | sub("^ "; "") | sub(" $"; "");
 def _pad2: tostring | if length < 2 then "0" + . else . end;
@@ -136,6 +145,29 @@ def dehumanize:
       | "\($c.mm | tonumber) \($hour) * * \($dow)"
     else null end;
 def _jobre: "^(?<id>[0-9a-f]{8}) [\u2014\u2013-] (?<schedule>.+?) \\((?<kind>recurring|one-shot)\\)(?: \\[(?<tag>[^\\]]*)\\])?(?:, next run (?<next>.+?))?:(?: (?<prompt>.*))?$";
+def parse_cronjobs:
+  (if type == "object" and ((.jobs // null) | type) == "array" then .jobs
+   elif type == "array" then .
+   else null end) as $jobs
+  | if $jobs == null then
+      {rows: [], notes: [], bad: ["unrecognized CronList result: \(tojson | .[:160])"], empty: false, source: "json"}
+    else
+      reduce $jobs[] as $j ({rows: [], notes: [], bad: [], empty: (($jobs | length) == 0), source: "json"};
+        if ($j | type) == "object" and (($j.id // null) | type) == "string" and ($j.id | length) > 0
+           and ((($j.cron // $j.humanSchedule // null) | type) == "string")
+           and ((($j.prompt // null) | type) == "string") then
+          .rows += [{
+            id: $j.id,
+            schedule: (($j.cron // $j.humanSchedule) | _ws),
+            cron: (if (($j.cron // "") | type) == "string" and ($j.cron // "" | cron_shaped) then ($j.cron | _ws) else null end),
+            recurring: ($j.recurring != false),
+            tag: (if $j.durable == true then "durable" else null end),
+            nextRun: ($j.nextFireAt // null),
+            prompt: $j.prompt,
+            truncated: false
+          }]
+        else .bad += ["unrecognized CronList job: \($j | tojson | .[:160])"] end)
+    end;
 def parse_cronlist:
   split("\n")
   | map(sub("\r$"; "") | sub("[\\s\u00a0\u202f]+$"; ""))
@@ -212,7 +244,13 @@ def _excerpt: (.prompt // "") | _ws | gsub("\""; "\u201d") | if length > 100 the
 
 # Parse stdin (CronList output) into {rows, notes, bad, empty} JSON.
 _parse_cronlist() {
-  jq -R -s -c "$JQ_CRONLIB parse_cronlist"
+  local input first
+  input=$(cat)
+  first="${input#"${input%%[![:space:]]*}"}"
+  case "${first:0:1}" in
+    "{"|"[") printf '%s' "$input" | jq -c "$JQ_CRONLIB parse_cronjobs" ;;
+    *) printf '%s\n' "$input" | jq -R -s -c "$JQ_CRONLIB parse_cronlist" ;;
+  esac
 }
 
 # Record a failed audit attempt WITHOUT touching entries or the last good
@@ -566,7 +604,9 @@ cmd_audit() {
   # errors), and until now nothing verified the post-reconcile state.
   #
   # stdin contract: the FULL CronList output, in either Claude Code shape
-  # (see "CronList parsing" above), or the literal "No scheduled jobs.".
+  # (see "CronList parsing" above), or the literal "No scheduled jobs.", or
+  # CronList's structured result ({"jobs": […]}) as hooks/cron-posttool.sh
+  # receives it.
   # Jobs are matched to entries by task id; schedule and prompt text are
   # informational. STRICT on drift: blank stdin, or any non-empty line that
   # is neither a job line nor the known "Scheduled tasks are turned off"
@@ -689,6 +729,7 @@ cmd_audit() {
       orphanKeys: ($orphanRows | map(.key)),
       blockedKeys: ($blockedRows | map(.key)),
       format: (if ($live | length) == 0 then "empty"
+               elif ($parsed.source // "") == "json" then "json"
                elif ($live | all(.cron != null and (.nextRun == null) and (.truncated | not))) then "cron"
                else "schedule-text" end),
       notes: ($parsed.notes | unique)
