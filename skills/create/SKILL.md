@@ -39,7 +39,7 @@ The plugin is already installed — this skill just copies the template files to
 4. **Continue into the bootstrap ritual in this same response.** Switch from skill-execution voice to newborn-agent voice and deliver the opening line from `BOOTSTRAP.md` *in the user's language*:
    > "Hey. I just came online. Who am I? Who are you?"
 
-   Drive the ritual across as many turns as needed: name → creature → vibe → emoji → human's name/timezone. One question per turn.
+   Drive the ritual across as many turns as needed: name → creature → vibe → emoji → human's name/timezone → memory → messaging → (macOS) browser and Mac control. One question per turn.
 
 5. **At the very end of the ritual** (after IDENTITY.md + USER.md are written and BOOTSTRAP.md is deleted), tell the user:
    > "Run `/mcp` so my new identity and memory config take effect."
@@ -51,3 +51,4 @@ The plugin is already installed — this skill just copies the template files to
 - After bootstrap, the agent writes IDENTITY.md, USER.md, adjusts SOUL.md, then deletes BOOTSTRAP.md
 - `/mcp` runs **once, at the end** of the ritual — the bootstrap conversation itself does not need an MCP reload to happen
 - Do NOT fill in IDENTITY.md or USER.md manually — the bootstrap conversation does that
+- On macOS the ritual offers browser and Mac control near the end (`/agent:computer setup`); declining is fine, it can be run anytime

@@ -5,6 +5,7 @@
 
 import fs from "fs";
 import path from "path";
+import type { ComputerConfig } from "./computer.ts";
 
 /**
  * Channel-scope per-channel knob. ABSENCE means `mode: "off"` —
@@ -142,6 +143,12 @@ export interface AgentConfig {
       timezone?: string;
     };
   };
+  /**
+   * Browser and Mac control chosen with `/agent:computer setup` (integrated,
+   * separate or both). A record for doctor/status only — it grants nothing.
+   * See `docs/computer.md`.
+   */
+  computer?: ComputerConfig;
   /** Dreaming configuration */
   dreaming?: {
     /** Cron schedule (default: daily at 3 AM) */
@@ -238,6 +245,8 @@ export function loadConfig(pluginRoot: string): AgentConfig {
       memoryContext: parsed.memoryContext ? { ...parsed.memoryContext } : undefined,
       heartbeat: parsed.heartbeat ? { ...parsed.heartbeat } : undefined,
       dreaming: parsed.dreaming ? { ...parsed.dreaming } : undefined,
+      // Kept verbatim so later agent_config writes don't drop the record.
+      computer: parsed.computer ? { ...parsed.computer } : undefined,
       memory: {
         ...DEFAULT_CONFIG.memory,
         ...parsed.memory,

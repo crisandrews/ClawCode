@@ -59,6 +59,7 @@ Key docs:
 - `docs/http-bridge.md` — optional HTTP server (webhooks, status)
 - `docs/webchat.md` — browser chat UI on top of the HTTP bridge
 - `docs/service.md` — always-on background service
+- `docs/computer.md` — browser and Mac control (`/agent:computer`; its rules live in a managed block in this file once set up)
 
 If a feature is marked optional in INDEX and not enabled in `agent-config.json`, don't pretend it works — tell the user how to turn it on.
 

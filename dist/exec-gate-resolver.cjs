@@ -1,4 +1,4 @@
-/* scope-exec-gate-bundle@a9e2df29203616e59f6180642b0a37b9e16e8feb61122b2d8c1d04bf762d44b5 */
+/* scope-exec-gate-bundle@6e1eed362681749cf2962d1edfca4a6e5bde1ba49e6354ea7f968ec6cf1e052b */
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -54,6 +54,8 @@ function loadConfig(pluginRoot) {
       memoryContext: parsed.memoryContext ? { ...parsed.memoryContext } : void 0,
       heartbeat: parsed.heartbeat ? { ...parsed.heartbeat } : void 0,
       dreaming: parsed.dreaming ? { ...parsed.dreaming } : void 0,
+      // Kept verbatim so later agent_config writes don't drop the record.
+      computer: parsed.computer ? { ...parsed.computer } : void 0,
       memory: {
         ...DEFAULT_CONFIG.memory,
         ...parsed.memory,
