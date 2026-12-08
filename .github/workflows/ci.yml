@@ -11,13 +11,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        # better-sqlite3 13 (N-API prebuilds) requires Node 22+; 26 is the
+        # current release line and the one that broke better-sqlite3 11.
+        node: [22, 24, 26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: ${{ matrix.node }}
       # package-lock.json is deliberately gitignored in this repo, so no
       # `npm ci` and no setup-node `cache: npm` (both require a lockfile).
       - run: npm install --no-fund --no-audit
@@ -28,3 +31,4 @@ jobs:
       - run: bash -n hooks/*.sh skills/crons/writeback.sh bin/cron-from.sh
       - run: npm test
       - run: npm run test:live
+      - run: npm run test:core

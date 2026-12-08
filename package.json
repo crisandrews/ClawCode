@@ -4,15 +4,19 @@
   "license": "MIT",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "npm install --silent >/dev/null 2>&1; exec npx tsx server.ts",
     "test": "npx tsx tests/service-generator-smoke.test.ts && npx tsx tests/scope-exec-gate.test.ts && npx tsx tests/scope-exec-gate-e2e.test.ts && npx tsx tests/scope-exec-gate-doctor.test.ts && npx tsx tests/scope-trust.test.ts && npx tsx tests/scope-trust-workspace.test.ts && npx tsx tests/scope-trust-legacy-hook.test.ts",
     "build:hook": "node scripts/build-exec-gate-hook.mjs",
-    "test:live": "tsx --test scripts/live-*.test.ts"
+    "test:live": "tsx --test scripts/live-*.test.ts",
+    "test:core": "tsx --test scripts/core-*.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
-    "better-sqlite3": "^11.0.0",
+    "better-sqlite3": "^13.0.3",
     "tsx": "^4.19.0"
   },
   "devDependencies": {

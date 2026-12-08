@@ -13,7 +13,7 @@
   <a href="https://github.com/crisandrews/ClawCode/stargazers"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/crisandrews/ClawCode/main/.github/stars-count.json&style=for-the-badge" alt="Stars"></a>
   <img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/crisandrews/ClawCode/main/.github/clone-count.json&style=for-the-badge" alt="Clones">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/node-%E2%89%A5%2018-blue?style=for-the-badge&logo=node.js&logoColor=white" alt="Node ≥ 18">
+  <img src="https://img.shields.io/badge/node-%E2%89%A5%2022-blue?style=for-the-badge&logo=node.js&logoColor=white" alt="Node ≥ 22">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20%28WSL2%29-blue?style=for-the-badge" alt="Platform">
 </p>
 
@@ -71,7 +71,7 @@ Coming from OpenClaw? `/agent:import` brings your agent's personality, memory, s
 
 ## [Prerequisites](#prerequisites)
 
-- [Node.js](https://nodejs.org/) v18+
+- [Node.js](https://nodejs.org/) v22+
 - Windows: Claude Code must be run from inside [WSL2](docs/wsl2.md) (not native PowerShell / cmd).
 
 ## [Quick Setup](#quick-setup)
@@ -378,7 +378,7 @@ agent_config(action='get')
 agent_config(action='set', key='memory.backend', value='qmd')
 ```
 
-Non-critical settings apply live. Critical settings need `/mcp` — the agent tells you which. Live setup additionally requires a new Claude process when its channel flags or launch environment change; use `/agent:live status` for its exact state and restart requirements.
+`get` masks secret-like values (`http.token`, keys, passwords, credentials in URLs) so they never reach the transcript; the file keeps the real values. Non-critical settings apply live. Critical settings need `/mcp` — the agent tells you which. Live setup additionally requires a new Claude process when its channel flags or launch environment change; use `/agent:live status` for its exact state and restart requirements.
 
 Full details: [`docs/config-reload.md`](docs/config-reload.md)
 
@@ -488,7 +488,7 @@ The agent never says "I'm Claude" — it uses its name from IDENTITY.md. Even wh
 
 Run `/agent:doctor` first — it checks everything in one shot. Add `--fix` to auto-repair safe issues.
 
-- **"Failed to reconnect to plugin:agent:clawcode" (or `:clawcode:clawcode` on community installs)** — Dependencies didn't install. Check Node.js v18+ (`node --version`). Then try manually depending on where you installed from: close Claude, run `cd ~/.claude/plugins/cache/clawcode/agent/*/  && npm install` (own marketplace) or `cd ~/.claude/plugins/cache/claude-community/clawcode/*/  && npm install` (community), then reopen Claude.
+- **"Failed to reconnect to plugin:agent:clawcode" (or `:clawcode:clawcode` on community installs)** — Dependencies didn't install. Check Node.js v22+ (`node --version`). Then try manually depending on where you installed from: close Claude, run `cd ~/.claude/plugins/cache/clawcode/agent/*/  && npm install` (own marketplace) or `cd ~/.claude/plugins/cache/claude-community/clawcode/*/  && npm install` (community), then reopen Claude.
 - **Agent has no personality** — Run `/mcp` to reload. The SessionStart hook injects identity from SOUL.md + IDENTITY.md.
 - **Memory search returns nothing** — Index builds on first search. For QMD: `agent_config(action='set', key='memory.backend', value='qmd')`.
 - **Agent doesn't remember things** — The active memory reflex uses bilingual synonyms but not everything. Try different keywords.

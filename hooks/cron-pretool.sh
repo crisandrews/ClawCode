@@ -41,9 +41,10 @@ PAYLOAD=$(cat 2>/dev/null || true)
 TOOL_NAME=$(printf '%s' "$PAYLOAD" | jq -r '.tool_name // empty' 2>/dev/null)
 [[ "$TOOL_NAME" == "CronCreate" ]] || exit 0
 
-# Reconcile bypass: SessionStart touches the marker before replaying the
-# registry's crons through CronCreate. Those calls re-use stored crons
-# and must not be gated.
+# Reconcile bypass: the reconcile envelope (STEP 4), the heartbeat repair
+# and the import/resume flows touch the marker right before replaying the
+# registry's crons through CronCreate. Those calls re-use stored crons and
+# must not be gated.
 if [[ -f "$RECONCILING_MARKER" ]]; then
   marker_mtime=$(stat -c %Y "$RECONCILING_MARKER" 2>/dev/null || stat -f %m "$RECONCILING_MARKER" 2>/dev/null || echo 0)
   now=$(date +%s)

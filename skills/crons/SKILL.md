@@ -66,17 +66,18 @@ Parse the user's phrasing and route to the right flow:
    bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" prune-expired
    ```
 
-2. Call `CronList`. Output is plain text, one line per live job:
+2. Call `CronList`. Output is plain text, one line per live job, in one of two shapes depending on the Claude Code version:
    ```
    <8hex-id> — <cron-expr> (recurring|one-shot) [session-only|durable]: <prompt>
+   <8hex-id> — <schedule in words or cron> (recurring|one-shot) [session-only], next run <time>: <prompt cut at ~80 chars>…
    ```
-   Empty state is the literal string `No scheduled jobs.`.
+   Empty state is the literal string `No scheduled jobs.`. The newer shape shows a cut prompt and the schedule in words — use the registry (step 4) for the real cron and full prompt; match rows to entries by id.
 
 3. Pipe the FULL CronList output (verbatim, including a literal `No scheduled jobs.`) to the mechanical auditor — it refreshes `lastSeenAlive`, relinks entries that survived under a new task id, and persists `.audit` for doctor/status to read offline:
    ```bash
    printf '%s\n' "<full CronList output>" | bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" audit
    ```
-   Exit 4 = format drift or blank input — surface it and render from raw data; don't retry. **LIST never auto-repairs:** if the audit reports `orphaned>0`, render those entries as ⚠️ and suggest `/agent:crons reconcile`; if it prints `blocked key=` lines (ambiguous live duplicates), render those as ⚠️dup and explain: link the right live id with `writeback.sh set-alive --key <key> --harness-task-id <id>` or delete the extras with `CronDelete`.
+   Exit 4 = unparseable CronList (neither known shape) or blank input — surface it and render from raw data; don't retry. **LIST never auto-repairs:** if the audit reports `orphaned>0`, render those entries as ⚠️ and suggest `/agent:crons reconcile`; if it prints `blocked key=` lines (ambiguous live duplicates), render those as ⚠️dup and explain: link the right live id with `writeback.sh set-alive --key <key> --harness-task-id <id>` or delete the extras with `CronDelete`.
 
 4. Read the registry:
    ```bash
@@ -216,24 +217,15 @@ Never say "session-only", "may not arrive", "vive en esta sesión", "puede que n
 
 Pause keeps the registry entry but removes the cron from the harness. Useful for "silence this reminder but don't lose it".
 
-1. Touch the suppression marker so PostToolUse won't tombstone on the upcoming `CronDelete`:
-   ```bash
-   touch "$CLAUDE_PROJECT_DIR/memory/.reconciling"
-   ```
-
-2. Read the entry's current `harnessTaskId`. If non-null, call `CronDelete(id=<id>)`.
-
-3. Mark paused in the registry:
+1. Mark paused in the registry FIRST — this unlinks the live job, so the `CronDelete` below can't tombstone the entry:
    ```bash
    bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" pause --key <key>
    ```
+   It prints `paused key=<key> previousTaskId=<id|none>`.
 
-4. Remove the marker:
-   ```bash
-   rm -f "$CLAUDE_PROJECT_DIR/memory/.reconciling"
-   ```
+2. If `previousTaskId` is not `none`, call `CronDelete(id=<previousTaskId>)`. (No marker needed: PostToolUse tombstones by task id, and the entry no longer carries it.)
 
-5. Confirm: `⏸ <key> pausado. Usa "/agent:crons resume <key>" para reactivar.`
+3. Confirm: `⏸ <key> pausado. Usa "/agent:crons resume <key>" para reactivar.`
 
 ---
 
@@ -275,7 +267,7 @@ Run the same repair loop as the SessionStart envelope, on demand. These steps ar
    bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" prune-expired
    ```
 3. Call `CronList` and pipe its FULL output to `writeback.sh audit`. Exit 4 (format drift / blank input) → STOP, remove the marker, surface the drift.
-4. If `orphaned=0`, skip to step 6. Otherwise, for each `orphan key=` line (orphan lines ONLY — `blocked key=` lines have ambiguous live duplicates and must NEVER be recreated): `CronCreate` with that entry's cron/prompt/recurring from the registry + `writeback.sh set-alive --key <key> --harness-task-id <new id>`. Continue past individual failures.
+4. If `orphaned=0`, skip to step 6. Otherwise, for each `orphan key=` line (orphan lines ONLY — `blocked key=` lines have ambiguous live duplicates and must NEVER be recreated): get the exact arguments with `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" recreate-args --key <key>` (one JSON line), call `CronCreate` with its cron/prompt/recurring verbatim (JSON-decoded) and `durable: true`, then `writeback.sh set-alive --key <key> --harness-task-id <new id>`. Continue past individual failures.
 5. `CronList` → `audit` again; if still `orphaned>0`, retry step 4 once for the remaining keys, then audit once more.
 6. If the latest audit reported `unknown>0` AND `blocked=0`: pipe the latest CronList output to `writeback.sh adopt-unknown`, then one final `CronList` → `audit`. If `blocked>0`, skip adoption — adopting ambiguous duplicates would cement them as separate reminders.
 7. Remove the marker:

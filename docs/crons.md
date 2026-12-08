@@ -73,7 +73,9 @@ The helper supports BSD `date` (macOS) and GNU `date` (Linux) — detected at ru
     "blocked": 0,
     "unknown": 0,
     "orphanKeys": [],
-    "blockedKeys": []
+    "blockedKeys": [],
+    "format": "schedule-text",
+    "notes": []
   },
   "entries": [
     {
@@ -109,18 +111,21 @@ The helper supports BSD `date` (macOS) and GNU `date` (Linux) — detected at ru
 | `paused` | `true` → skipped by reconcile until resumed. |
 | `tombstone` | ISO timestamp set when the user deletes the entry or `prune-expired` retires a fired one-shot. Non-null entries are skipped by reconcile (resurrection-proof). Kept indefinitely; `/agent:doctor` warns when tombstones are older than 30 days. |
 | `adoptedAt` | Non-null if the entry came from `adopt-unknown` (a cron that existed in harness but not in registry — e.g., hook crashed). |
+| `tombstoneReason` | Optional. `cron-delete` when the PostToolUse hook tombstoned the entry after a `CronDelete` (lets `pause` undo a delete that was really the first half of a legacy-order PAUSE). |
 | `targetEpoch` | For one-shots: epoch seconds of the intended firing time, recorded at creation from `cron-from.sh`'s real date math (stamp line 3). `null` for recurring entries and for entries created before this field existed. This is what lets `prune-expired` retire fired one-shots safely — a 5-field cron carries no year, so date math alone cannot decide expiry. |
 
-Top-level `audit` (written by `writeback.sh audit`, absent until the first audit runs): the last mechanical CronList-vs-registry diff — `at`, `expected` (active entries), `alive`, `orphaned` (safe to auto-recreate), `relinked` (entries re-bound to a surviving harness id instead of recreated), `blocked` (entries with AMBIGUOUS live duplicates — never auto-recreated, surfaced for manual resolution), `unknown` (live harness crons not in the registry), `orphanKeys[]`, `blockedKeys[]`. This is what `/agent:doctor` reads offline to warn about reminders that are registered but not firing (issue #32's silent-orphan failure mode).
+Top-level `audit` (written by `writeback.sh audit`, absent until the first audit runs): the last mechanical CronList-vs-registry diff — `at`, `expected` (active entries), `alive`, `orphaned` (safe to auto-recreate), `relinked` (entries re-bound to a surviving harness id instead of recreated), `blocked` (entries with AMBIGUOUS live duplicates — never auto-recreated, surfaced for manual resolution), `unknown` (live harness crons not in the registry), `orphanKeys[]`, `blockedKeys[]`, `format` (`cron` = every job showed a raw cron and a full prompt, `schedule-text` = newer CronList with schedules in words / cut prompts, `empty`) and `notes[]` (`scheduled-tasks-disabled` when CronList said scheduled tasks are off in that session). This is what `/agent:doctor` reads offline to warn about reminders that are registered but not firing (issue #32's silent-orphan failure mode).
+
+Top-level `auditFailure` (`{at, reason}`): written when an audit attempt exits 4 (unparseable CronList or blank input) — entries and the last good `audit` are left untouched — and cleared by the next successful audit. Doctor uses it to say "audit failing since …" instead of presenting an old `audit` as current.
 
 ## How it works
 
 ### Components
 
 - **`bin/cron-from.sh`** — deterministic cron expression generator (see "Time arithmetic" above). Pure bash + jq; no LLM math. Single source of truth for converting natural-language times into cron expressions in host-local TZ.
-- **`skills/crons/writeback.sh`** — the sole writer to the registry. Subcommands: `seed-defaults`, `upsert`, `tombstone`, `set-alive`, `adopt-unknown`, `audit`, `pause`, `resume`, `migration-mark`, `prune-expired`. Atomic write (tmp-file + mv), lockfile-protected (`memory/.crons-lock/`). `set-alive` and `audit` also refresh the `.reconciling` marker mtime when the marker exists **and is still fresh (<10 min)**, so the hooks' bypass window slides as long as a reconcile keeps making real progress — a stale marker left by a crashed reconcile is never resurrected. `prune-expired` tombstones `recurring=false` entries whose `targetEpoch` already passed, and reports legacy date-shaped entries (no `targetEpoch`) as suspects without mutating them. `audit` is the mechanical completion check: it takes the FULL `CronList` output on stdin (strict parse; blank input or any unparseable line = exit 4, nothing persisted), refreshes `lastSeenAlive` for confirmed-alive entries, safely relinks an orphaned entry when exactly one unclaimed live cron matches its (cron, prompt, recurring) triple — the "CronCreate succeeded but set-alive never ran" case — and classifies the rest: `orphan` (no matching live cron; safe for callers to recreate) vs `blocked` (matching live duplicates exist but the link is ambiguous; callers must NEVER auto-recreate these — that would add a third copy — and must skip `adopt-unknown` while any exist). Persists the `.audit` summary and prints `orphan key=…` / `blocked key=…` lines plus `audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M`.
-- **`hooks/reconcile-crons.sh`** — SessionStart. Seeds defaults, prunes expired one-shots (best-effort, never blocks the reconcile), cleans legacy `.crons-created`, detects migration need, emits a reconcile envelope for the agent to execute.
-- **`hooks/cron-posttool.sh`** — PostToolUse. Captures ad-hoc `CronCreate` (as `source: ad-hoc`) and tombstones on `CronDelete`. Also persists the helper's target epoch (stamp line 3) as `targetEpoch` when the stamp cron matches the created cron. Tolerant of v2.1.114 and legacy harness response formats. Suppressed when `memory/.reconciling` marker is fresh (prevents duplicates during reconcile / import batches).
+- **`skills/crons/writeback.sh`** — the sole writer to the registry. Subcommands: `seed-defaults`, `upsert`, `tombstone`, `set-alive`, `adopt-unknown`, `audit`, `pause`, `resume`, `migration-mark`, `prune-expired`, plus the read-only `recreate-args --key <k>` (one JSON line with the exact `CronCreate` arguments of an entry — repair loops use it so prompts are copied from the registry, never from a truncated `CronList` line). Atomic write (tmp-file + mv), lockfile-protected (`memory/.crons-lock/`). `set-alive` and `audit` also refresh the `.reconciling` marker mtime when the marker exists **and is still fresh (<10 min)**, so the hooks' bypass window slides as long as a reconcile keeps making real progress — a stale marker left by a crashed reconcile is never resurrected. `prune-expired` tombstones `recurring=false` entries whose `targetEpoch` already passed, and reports legacy date-shaped entries (no `targetEpoch`) as suspects without mutating them. `audit` is the mechanical completion check: it takes the FULL `CronList` output on stdin in either harness shape (see "CronList contract" below; blank input or any line that is neither a job line nor the known "scheduled tasks are turned off" header = exit 4, entries untouched, only `auditFailure` recorded), matches jobs to entries **by task id** (schedule and prompt text are informational), refreshes `lastSeenAlive` for confirmed-alive entries, safely relinks an orphaned entry when exactly one unclaimed live job is compatible with it and no other orphan is — the "CronCreate succeeded but set-alive never ran" case; compatible = same recurring flag, same prompt (a prompt shown cut with `…` must be a prefix of the registry prompt) and a schedule equal to the entry's cron or to that cron rendered in words the way Claude Code renders it (unknown wording counts as compatible, so ambiguity ends up blocked rather than duplicated) — and classifies the rest: `orphan` (no matching live cron; safe for callers to recreate) vs `blocked` (matching live duplicates exist but the link is ambiguous; callers must NEVER auto-recreate these — that would add a third copy — and must skip `adopt-unknown` while any exist). Persists the `.audit` summary and prints `orphan key=…` / `blocked key=…` lines plus `audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M`.
+- **`hooks/reconcile-crons.sh`** — SessionStart. Seeds defaults, prunes expired one-shots (best-effort, never blocks the reconcile), cleans legacy `.crons-created` and a stale (≥10 min) `.reconciling` marker, detects migration need, emits a reconcile envelope for the agent to execute. The envelope carries **counts only** (active / paused / deleted, counted with `jq`) — never the prompts, which made it grow past what survives context compaction on large registries; the agent fetches each orphan's arguments with `recreate-args`.
+- **`hooks/cron-posttool.sh`** — PostToolUse. Captures ad-hoc `CronCreate` (as `source: ad-hoc`) and tombstones on `CronDelete`. Also persists the helper's target epoch (stamp line 3) as `targetEpoch` when the stamp cron matches the created cron. Tolerant of the current and legacy harness response formats (`CronDelete` now answers `{"id": …}`; PostToolUse only fires on success, so it tombstones unless the response explicitly reports a failure). Capture of `CronCreate` is suppressed while the `memory/.reconciling` marker is fresh (prevents duplicates during reconcile / import / resume batches); `CronDelete` is **never** suppressed — a suppressed delete left the entry active and the next reconcile resurrected it.
 - **`hooks/cron-pretool.sh`** — PreToolUse. Gates `CronCreate` so the cron expression must come from a recent `bin/cron-from.sh` invocation. Reads `memory/.cron-last-stamp` (three lines: cron, epoch, target epoch; the gate consumes the first two), exits 2 with a pedagogical stderr message if the stamp is missing, stale (>120s), or its cron doesn't match `tool_input.cron` — every rejection also teaches the mid-reconcile recovery (re-touch the marker and retry). Same `.reconciling` bypass as the posttool hook — SessionStart reconcile replays crons from the registry and must not be gated.
 - **`skills/crons/SKILL.md`** — agent-facing dispatcher. Routes subcommand phrasings (and natural-language requests) to the right flow, calls `bin/cron-from.sh` for time math, then `CronCreate` / `CronDelete` as needed.
 
@@ -134,17 +139,18 @@ Top-level `audit` (written by `writeback.sh audit`, absent until the first audit
        targetEpoch passed; reports legacy date-shaped suspects in the banner)
    c. Remove legacy .crons-created marker
    d. Detect migration (IMPORT_BACKLOG.md + ~/.openclaw/cron/jobs.json + unanswered)
-   e. touch memory/.reconciling  (recursion guard for PostToolUse)
-   f. Build reconcile envelope with EXPECTED entries; emit atomically
+   e. Remove a stale (>=10 min) memory/.reconciling left by an earlier session
+   f. Build the reconcile envelope (counts only — no prompts); emit atomically
 
 2. Agent executes the envelope (audit-first; every count below is computed
    mechanically by writeback.sh, never by the agent)
    - ToolSearch → CronList → writeback.sh audit  (refresh lastSeenAlive,
      relink survivors, print orphan keys; exit 4 = format drift → stop)
-   - CronCreate each remaining orphan key + writeback.sh set-alive (each
-     set-alive/audit refreshes the still-fresh .reconciling marker, so the
-     bypass window slides while the reconcile progresses; individual
-     failures don't abort the loop)
+   - touch memory/.reconciling, then for each remaining orphan key:
+     writeback.sh recreate-args → CronCreate (verbatim args) → writeback.sh
+     set-alive (each set-alive/audit refreshes the still-fresh .reconciling
+     marker, so the bypass window slides while the reconcile progresses;
+     individual failures don't abort the loop)
    - CronList → audit again; retry the orphans once if needed
    - adopt-unknown only if the audit saw unknown>0 AND blocked=0 (adopting
      ambiguous duplicates would cement them), then one final audit
@@ -176,7 +182,9 @@ User: "remind me in 4 hours to exercise"
 | `jq` not installed | Reconcile emits a degraded envelope with only the two defaults. |
 | CronCreate fails for one entry | Logged to `memory/crons-errors.jsonl`. Next reconcile retries. |
 | Hook itself errors | Exit 0 with a warning. Session start is never blocked. |
-| `CronList` format changes upstream | Regex parsers abort loudly (`harness shape drift`). `audit` is strict: ANY unparseable non-empty line (or blank input) is exit 4 with nothing persisted. `adopt-unknown` keeps its original zero-match guard: it aborts (exit 4) only when no line matched, and can partially adopt on mixed valid/malformed input — acceptable because adoption is additive and idempotent. |
+| `CronList` format changes upstream | Both known shapes are parsed (see "CronList contract"). Anything else aborts loudly (`harness shape drift`): `audit` and `adopt-unknown` exit 4 on blank input or ANY non-empty line that is neither a job line nor the known header, with entries untouched (`audit` records `auditFailure` so doctor shows the audit as failing, not its old numbers as current). |
+| `CronDelete` while a reconcile/import marker is active | Still tombstones the entry (only `CronCreate` capture is suppressed by the marker), so the next reconcile cannot resurrect a deleted reminder. PAUSE records the pause before its `CronDelete`; a legacy-order pause (delete first) is undone by `writeback.sh pause` when the tombstone came from that delete less than 10 minutes earlier. |
+| Live job unknown to the registry, with a prompt cut by `CronList` | `adopt-unknown` adopts only jobs it can replay losslessly (full prompt; schedule that is a cron or words that map back to one) and prints `skipped id=… reason=…` for the rest instead of storing a guessed prompt. |
 | Reconcile envelope partially executed (agent stalled, turn ended, per-entry failures) | `writeback.sh audit` is the mechanical completion check: the envelope re-audits after recreation and retries once; orphans that survive are persisted in `.audit`, surfaced to the user, warned about by `/agent:doctor`, and self-healed by the heartbeat's always-on cron-health step (every 30 min) — a long-running session no longer waits days for the next SessionStart. |
 | Two sessions on same workspace | The lock (`memory/.crons-lock/`) serializes individual registry writes only — it does NOT stop both sessions from reconciling and double-creating harness crons. Known limitation; a registry session-lease is the planned fix. |
 | Same cron + prompt re-inserted under a different key | `writeback.sh upsert` refuses with exit 5 and a pedagogical message pointing at the existing entry. Prevents the "hook captured as `harness-<id>` then manual upsert with custom key" duplicate pattern. `--source openclaw-import` is exempt (batch imports may carry repeated payloads). |
@@ -190,10 +198,19 @@ Probed `CronCreate` / `CronList` / `CronDelete` schemas + live calls:
 
 1. **Full Cron\* tool surface:** exactly three tools exist — `CronCreate`, `CronList`, `CronDelete`.
 2. **`CronCreate` main description contradicts its `durable` parameter.** Main text says *"nothing is written to disk"*; the flag claims to persist. Empirical check confirms the main description is authoritative.
-3. **`CronCreate` response format:** `Scheduled <recurring|one-shot> job <8hex-id> (<cron-expr>). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days. Use CronDelete to cancel sooner.`
-4. **`CronList` response format (text, one line per job):** `<8hex-id> — <cron-expr> (recurring|one-shot) [session-only|durable]: <prompt>`. Empty = the literal string `No scheduled jobs.`.
+3. **`CronCreate` response format:** `Scheduled <recurring|one-shot> job <8hex-id> (<cron-expr>). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days. Use CronDelete to cancel sooner.` (Newer: `Scheduled recurring job <id> (<schedule>). Next run: … ` / `Scheduled one-shot task <id> (…)`; the hook reads `tool_response.id`.)
+4. **`CronList` response format (text, one line per job):** `<8hex-id> — <cron-expr> (recurring|one-shot) [session-only|durable]: <prompt>`. Empty = the literal string `No scheduled jobs.`. Changed later — see "CronList contract" below.
 5. **Task IDs are 8 hex chars** (~4B namespace).
-6. **`CronList` includes the full `prompt`** → adoption is lossless.
+6. **`CronList` includes the full `prompt`** → adoption is lossless. No longer true in newer versions (prompts are cut), so adoption is now restricted to rows that are still lossless.
+
+### CronList contract (both shapes, re-verified on Claude Code 2.1.33x)
+
+```
+old: <8hex> — <cron-expr> (recurring|one-shot) [session-only|durable]: <full prompt>
+new: <8hex> — <schedule> (recurring|one-shot)[ [session-only]][, next run <time>]: <prompt>
+```
+
+In the new shape `<schedule>` is the cron rendered in words when Claude Code can (`Every 30 minutes`, `Every day at 9:00 PM`, `Weekdays at 7:45 AM`, `Every Monday at 8:00 AM`, `Every hour at :15`) and the raw cron otherwise (`17 10,15,21 * * *`, one-shot dates such as `21 15 2 12 *`); the `[session-only]` tag is omitted for durable jobs; `next run` includes the scheduler's per-job offset; and the prompt is cut to its first line and about 80 columns, ending in `…`. A header line `Scheduled tasks are turned off in this session, …` may precede the jobs. `writeback.sh` parses both shapes with one jq parser, matches by task id, and treats schedule and prompt text as informational. `CronDelete` answers `{"id": "<id>"}` (shown as `Cancelled job <id>.`); an unknown id fails validation and goes to PostToolUseFailure, not PostToolUse.
 7. **Recurring tasks auto-expire after 7 days** in the harness. Reconcile recreates them.
 
 ## What the fix does NOT do
@@ -206,14 +223,14 @@ Probed `CronCreate` / `CronList` / `CronDelete` schemas + live calls:
 
 ### Doctor check
 
-`/agent:doctor` now reports on the registry, including the last persisted audit:
+`/agent:doctor` now reports on the registry, including the last persisted audit and its age:
 
 ```
-Cron registry · 5 active · 1 paused · 2 tombstoned · last audit 2026-06-11T16:10: 5/5 alive
+Cron registry · 5 active · 1 paused · 2 tombstoned · last audit 2026-06-11T16:10 (12m ago): 5/5 alive
 jq · jq available in PATH
 ```
 
-If the last audit recorded orphans (registry says active, harness fires nothing — the issue #32 failure mode), doctor warns with the orphaned keys and points at `/agent:crons reconcile`, regardless of how old the audit is. If it recorded blocked entries (ambiguous live duplicates that auto-repair refuses to touch), doctor warns with those keys and points at `/agent:crons list` for manual resolution (link the right live id with `writeback.sh set-alive`, or `CronDelete` the extras). If stale tombstones (>30 days) are found, doctor flags a warn. This is informational: tombstoned entries are inert and deliberately kept (they are what makes deletion resurrection-proof). Nothing purges them automatically; remove them from `memory/crons.json` by hand only if the list bothers you.
+If the last audit recorded orphans (registry says active, harness fires nothing — the issue #32 failure mode), doctor warns with the orphaned keys and points at `/agent:crons reconcile`; when that audit is more than 24 h old the orphans are reported "as of that audit — re-check" rather than as current. An audit older than 24 h is itself a warning (the heartbeat audits every beat, so it means the heartbeat is not running). If an audit attempt failed after the last good one (`auditFailure`: CronList format drift or blank input), doctor reports "audit FAILING since …" and labels the stored numbers as possibly stale instead of presenting them as current. If it recorded blocked entries (ambiguous live duplicates that auto-repair refuses to touch), doctor warns with those keys and points at `/agent:crons list` for manual resolution (link the right live id with `writeback.sh set-alive`, or `CronDelete` the extras). If stale tombstones (>30 days) are found, doctor flags a warn. This is informational: tombstoned entries are inert and deliberately kept (they are what makes deletion resurrection-proof). Nothing purges them automatically; remove them from `memory/crons.json` by hand only if the list bothers you.
 
 ### Audit trail
 

@@ -16,9 +16,9 @@ Run the agent's periodic checks. Triggered every 30 minutes by a local cron, or 
      `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" prune-expired`
    - Call `CronList` and pipe its FULL output to:
      `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" audit`
-     (mechanical diff: refreshes `lastSeenAlive`, relinks survivors, prints `orphan key=…` / `blocked key=…` lines and an `audit: alive=K/N …` summary; exit 4 = format drift — stop, surface it, do not create anything).
+     (mechanical diff, by task id, of either CronList shape: refreshes `lastSeenAlive`, relinks survivors, prints `orphan key=…` / `blocked key=…` lines and an `audit: alive=K/N …` summary; exit 4 = unparseable CronList or blank input — stop, surface it, do not create anything).
    - If `orphaned=0` and `blocked=0`: clear `cronAudit.pending` in `memory/heartbeat-state.json` if set — done, say nothing.
-   - If `orphaned>0`: repair `orphan key=` lines ONLY (NEVER `blocked key=` lines — those have ambiguous live duplicates; recreating them would add a third copy). `touch "$CLAUDE_PROJECT_DIR/memory/.reconciling"` (the registry's crons are replayed verbatim, so the cron-from.sh stamp gate must be bypassed), then for each orphan key: `CronCreate` with that entry's cron/prompt/recurring from `memory/crons.json` + `writeback.sh set-alive --key <key> --harness-task-id <new id>`; continue past individual failures. Then `rm -f "$CLAUDE_PROJECT_DIR/memory/.reconciling"` immediately and re-run `CronList` → `audit`.
+   - If `orphaned>0`: repair `orphan key=` lines ONLY (NEVER `blocked key=` lines — those have ambiguous live duplicates; recreating them would add a third copy). `touch "$CLAUDE_PROJECT_DIR/memory/.reconciling"` (the registry's crons are replayed verbatim, so the cron-from.sh stamp gate must be bypassed), then for each orphan key: `bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" recreate-args --key <key>` (one JSON line with the exact arguments — never copy the prompt from CronList, which cuts it) → `CronCreate` with that cron/prompt/recurring verbatim and `durable: true` → `writeback.sh set-alive --key <key> --harness-task-id <new id>`; continue past individual failures. Then `rm -f "$CLAUDE_PROJECT_DIR/memory/.reconciling"` immediately and re-run `CronList` → `audit`.
    - **Notification throttle:** write the keys still orphaned-after-repair or blocked into `cronAudit.pending` (with a timestamp) in `memory/heartbeat-state.json`. Notify the user ONLY when the same key(s) were already in `cronAudit.pending` from the previous beat — one notice (orphans: "couldn't re-create X, run /agent:crons reconcile"; blocked: "X has duplicate live reminders, review with /agent:crons list"), then record it as notified so it doesn't repeat every beat.
 
 2. **Check active hours** — read `agent-config.json` for `heartbeat.activeHours`. If outside the window, skip the remaining steps silently (the cron-health step above already ran).
@@ -31,6 +31,8 @@ Run the agent's periodic checks. Triggered every 30 minutes by a local cron, or 
    - Memory consolidation: review last 3 daily logs → distill insights → update MEMORY.md
    - Dream review: `dream(action='status')` → note high-recall items not yet promoted
    - Custom checks: whatever the user added to HEARTBEAT.md (emails, health, projects, etc.)
+
+   - Memory index: nothing to do. With the QMD backend the MCP server re-indexes and embeds new memory files by itself (`/agent:doctor` shows when it last did); don't run `qmd` from the heartbeat.
 
 6. **Proactive work** (do without asking):
    - Organize memory files

@@ -67,6 +67,133 @@ ensure_memory_dir() {
   mkdir -p "$MEMORY_DIR"
 }
 
+# --- CronList parsing (shared by audit + adopt-unknown) ---------------------
+# Claude Code has printed two CronList shapes, one line per job:
+#   old: <8hex> — <cron-expr> (recurring|one-shot) [session-only|durable]: <full prompt>
+#   new: <8hex> — <schedule> (recurring|one-shot)[ [session-only]][, next run <time>]: <prompt>
+# In the new shape <schedule> is the cron rendered in words when Claude Code
+# can ("Every 30 minutes", "Weekdays at 7:45 AM") and the raw cron otherwise;
+# the tag is omitted for durable jobs, and the prompt is cut to its first line
+# and ~80 columns with a trailing "…". Jobs are therefore matched by task id;
+# the schedule and prompt text are informational, used only to relink an
+# entry whose id was never recorded (see cmd_audit). An optional header line
+# ("Scheduled tasks are turned off in this session…") is reported, not parsed
+# as a job. Anything else that is not blank is genuine drift.
+JQ_CRONLIB='
+def _ws: gsub("[\\s\u00a0\u2007\u202f]+"; " ") | sub("^ "; "") | sub(" $"; "");
+def _pad2: tostring | if length < 2 then "0" + . else . end;
+def cron_shaped:
+  (_ws | split(" ")) as $f
+  | ($f | length) == 5
+    and ($f[0] | test("^[-0-9*/,]+$")) and ($f[1] | test("^[-0-9*/,]+$"))
+    and ($f[2:] | all(test("^[-0-9A-Za-z*/,?#]+$")));
+def _t12($m; $h):
+  "\(if ($h % 12) == 0 then 12 else ($h % 12) end):\($m | _pad2) \(if $h < 12 then "AM" else "PM" end)";
+def _days: ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+# Mirror of how Claude Code (2.1.33x) renders a cron in CronList. Only used to
+# compare a registry cron with a schedule shown in words; unknown shapes stay raw.
+def humanize:
+  . as $raw
+  | (_ws | split(" ")) as $n
+  | if ($n | length) != 5 then $raw
+    else
+      $n[0] as $s | $n[1] as $o | $n[2] as $a | $n[3] as $u | $n[4] as $d
+      | ($o == "*" and $a == "*" and $u == "*" and $d == "*") as $hourly
+      | if $hourly and $s == "*" then "Every minute"
+        elif $hourly and ($s | test("^\\*/[0-9]+$")) then
+          ($s[2:] | tonumber) as $c | if $c == 1 then "Every minute" else "Every \($c) minutes" end
+        elif ($s | test("^[0-9]+$")) and $hourly then
+          ($s | tonumber) as $l | if $l == 0 then "Every hour" else "Every hour at :\($l | _pad2)" end
+        elif ($s | test("^[0-9]+$")) and ($o | test("^\\*/[0-9]+$")) and $a == "*" and $u == "*" and $d == "*" then
+          ($o[2:] | tonumber) as $l | ($s | tonumber) as $c
+          | (if $c == 0 then "" else " at :\($c | _pad2)" end) as $p
+          | if $l == 1 then "Every hour\($p)" else "Every \($l) hours\($p)" end
+        elif (($s | test("^[0-9]+$")) | not) or (($o | test("^[0-9]+$")) | not) then $raw
+        else
+          ($s | tonumber) as $m | ($o | tonumber) as $h
+          | if $a == "*" and $u == "*" and $d == "*" then "Every day at \(_t12($m; $h))"
+            elif $a == "*" and $u == "*" and ($d | test("^[0-9]$")) then "Every \(_days[($d | tonumber) % 7]) at \(_t12($m; $h))"
+            elif $a == "*" and $u == "*" and $d == "1-5" then "Weekdays at \(_t12($m; $h))"
+            else $raw end
+        end
+    end;
+# Inverse of humanize for adopt-unknown: a cron with the same meaning, or null.
+def dehumanize:
+  _ws as $h
+  | if ($h | cron_shaped) then $h
+    elif $h == "Every minute" then "* * * * *"
+    elif ($h | test("^Every [0-9]+ minutes$")) then "*/\($h | capture("^Every (?<n>[0-9]+)").n) * * * *"
+    elif $h == "Every hour" then "0 * * * *"
+    elif ($h | test("^Every hour at :[0-9]{2}$")) then "\($h | capture(":(?<m>[0-9]{2})$").m | tonumber) * * * *"
+    elif ($h | test("^Every [0-9]+ hours( at :[0-9]{2})?$")) then
+      ($h | capture("^Every (?<n>[0-9]+) hours(?: at :(?<m>[0-9]{2}))?$")) as $c
+      | "\(($c.m // "0") | tonumber) */\($c.n) * * *"
+    elif ($h | test("^(Every day|Every (Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)|Weekdays) at [0-9]{1,2}:[0-9]{2} ?[AaPp][Mm]$")) then
+      ($h | capture("^(?<when>.+) at (?<hh>[0-9]{1,2}):(?<mm>[0-9]{2}) ?(?<ap>[AaPp][Mm])$")) as $c
+      | ((($c.hh | tonumber) % 12) + (if ($c.ap | ascii_upcase) == "PM" then 12 else 0 end)) as $hour
+      | (if $c.when == "Every day" then "*" elif $c.when == "Weekdays" then "1-5"
+         else (_days | index($c.when[6:]) | tostring) end) as $dow
+      | "\($c.mm | tonumber) \($hour) * * \($dow)"
+    else null end;
+def _jobre: "^(?<id>[0-9a-f]{8}) [\u2014\u2013-] (?<schedule>.+?) \\((?<kind>recurring|one-shot)\\)(?: \\[(?<tag>[^\\]]*)\\])?(?:, next run (?<next>.+?))?:(?: (?<prompt>.*))?$";
+def parse_cronlist:
+  split("\n")
+  | map(sub("\r$"; "") | sub("[\\s\u00a0\u202f]+$"; ""))
+  | map(select(test("\\S")))
+  | reduce .[] as $line ({rows: [], notes: [], bad: [], empty: false};
+      if ($line | test("^\\s*No scheduled jobs\\.?$")) then .empty = true
+      elif ($line | test("^Scheduled tasks are turned off in this session")) then .notes += ["scheduled-tasks-disabled"]
+      else
+        ((($line | capture(_jobre)) // null)) as $m
+        | if $m == null then .bad += [$line]
+          else .rows += [{
+            id: $m.id,
+            schedule: ($m.schedule | _ws),
+            cron: (if ($m.schedule | cron_shaped) then ($m.schedule | _ws) else null end),
+            recurring: ($m.kind == "recurring"),
+            tag: $m.tag,
+            nextRun: $m.next,
+            prompt: ($m.prompt // ""),
+            truncated: (($m.prompt // "") | endswith("\u2026"))
+          }] end
+      end);
+# Relink compatibility between a live row and a registry entry (no id match).
+def _prompt_ok($r; $e):
+  ($e.prompt // "" | _ws) as $full
+  | ($r.prompt | _ws) as $shown
+  | if $r.truncated then ($full | startswith($shown | sub("\u2026$"; "") | sub(" $"; "")))
+    else $full == $shown end;
+def _sched_ok($r; $e):
+  ($e.cron // "" | _ws) as $c
+  | ($r.schedule | _ws) as $s
+  | ($c | humanize | _ws) as $words
+  | if $s == $c then true
+    elif ($s | cron_shaped) then false
+    elif ($words | ascii_downcase) == ($s | ascii_downcase) then true
+    elif ($words != $c) and ($s | test("^(Every |Weekdays at )"; "i")) then false
+    else true end;
+def compatible($r; $e): ($r.recurring == $e.recurring) and _sched_ok($r; $e) and _prompt_ok($r; $e);
+'
+
+# Parse stdin (CronList output) into {rows, notes, bad, empty} JSON.
+_parse_cronlist() {
+  jq -R -s -c "$JQ_CRONLIB parse_cronlist"
+}
+
+# Record a failed audit attempt WITHOUT touching entries or the last good
+# .audit, so offline readers (doctor) can tell a stale audit from a current
+# one. Caller holds the lock. Best-effort.
+_record_audit_failure() {
+  local reason="$1" now updated
+  now=$(iso_now)
+  updated=$(jq --arg now "$now" --arg reason "$reason" \
+    '.auditFailure = {at: $now, reason: $reason}' "$REGISTRY" 2>/dev/null || true)
+  if [[ -n "$updated" ]] && printf '%s' "$updated" \
+      | jq -e '.version == 1 and (.entries | type == "array")' >/dev/null 2>&1; then
+    printf '%s\n' "$updated" | write_atomic
+  fi
+}
+
 ensure_jq() {
   if ! command -v jq >/dev/null 2>&1; then
     echo "writeback.sh: jq is required but not installed" >&2
@@ -270,7 +397,7 @@ cmd_upsert() {
           .targetEpoch = (if $tepoch == "" then (.targetEpoch // null) else ($tepoch | tonumber) end) |
           .lastSeenAlive = $now |
           (if .tombstone != null then
-             .tombstone = null | .createdAt = $now
+             .tombstone = null | .createdAt = $now | del(.tombstoneReason)
            else . end)
         else . end
       )
@@ -299,11 +426,12 @@ cmd_upsert() {
 }
 
 cmd_tombstone() {
-  local key="" harness_id=""
+  local key="" harness_id="" reason=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --key) key="$2"; shift 2;;
       --harness-task-id) harness_id="$2"; shift 2;;
+      --reason) reason="$2"; shift 2;;
       *) echo "tombstone: unknown flag $1" >&2; exit 2;;
     esac
   done
@@ -315,12 +443,17 @@ cmd_tombstone() {
   acquire_lock
   [[ -f "$REGISTRY" ]] || return 0  # nothing to tombstone
 
+  # Already-tombstoned entries keep their original timestamp. --reason is
+  # recorded as .tombstoneReason (hooks/cron-posttool.sh passes
+  # "cron-delete"; cmd_pause uses it to undo a delete that was really the
+  # first half of a legacy-order PAUSE).
   local now
   now=$(iso_now)
-  jq --arg key "$key" --arg harness "$harness_id" --arg now "$now" '
+  jq --arg key "$key" --arg harness "$harness_id" --arg reason "$reason" --arg now "$now" '
     .entries |= map(
-      if ($key != "" and .key == $key) or ($harness != "" and .harnessTaskId == $harness) then
-        .tombstone = $now
+      if .tombstone == null and (($key != "" and .key == $key) or ($harness != "" and .harnessTaskId == $harness)) then
+        .tombstone = $now |
+        (if $reason != "" then .tombstoneReason = $reason else . end)
       else . end
     ) |
     .updatedAt = $now
@@ -375,30 +508,40 @@ cmd_audit() {
   # reconcile can partially fail (turn budget, interleaved chat, per-entry
   # errors), and until now nothing verified the post-reconcile state.
   #
-  # stdin contract: the FULL CronList output — one line per alive job
-  #   "<8hex-id> — <cron-expr> (recurring|one-shot) [session-only|durable]: <prompt>"
-  # or the literal "No scheduled jobs.". STRICT: blank stdin and any
-  # unparseable non-empty line are format drift (exit 4, nothing persisted) —
-  # a broken pipe must never mark every reminder orphaned.
+  # stdin contract: the FULL CronList output, in either Claude Code shape
+  # (see "CronList parsing" above), or the literal "No scheduled jobs.".
+  # Jobs are matched to entries by task id; schedule and prompt text are
+  # informational. STRICT on drift: blank stdin, or any non-empty line that
+  # is neither a job line nor the known "Scheduled tasks are turned off"
+  # header, is exit 4 — entries and the last good .audit are left untouched
+  # (only .auditFailure is recorded) so a broken pipe can never mark every
+  # reminder orphaned.
   #
   # Effects (single jq pass, atomic, lock-held):
   #   - active entries whose harnessTaskId is alive → lastSeenAlive=now
-  #   - safe relink: an orphaned entry whose (cron,prompt,recurring) triple
-  #     matches EXACTLY ONE unclaimed live row — and is itself the only
-  #     orphan with that triple — gets that row's id instead of a recreate
-  #     (handles "CronCreate succeeded, set-alive never ran").
-  #   - BLOCKED (never guess, never auto-recreate): an orphaned entry whose
-  #     triple matches ≥1 unclaimed live row but can't be relinked
-  #     unambiguously (multiple candidates, or multiple orphan twins). Auto-
-  #     recreating those would add a THIRD copy next to live duplicates from
-  #     prior partial successes — they are surfaced for manual resolution.
+  #   - safe relink: an orphaned entry compatible with EXACTLY ONE unclaimed
+  #     live row — a row no other orphan is compatible with — gets that row's
+  #     id instead of a recreate ("CronCreate succeeded, set-alive never
+  #     ran"). Compatible = same recurring flag, same prompt (a prompt shown
+  #     cut with "…" must be a prefix of the registry prompt), and a schedule
+  #     that is the entry's cron, or that cron rendered in words the way
+  #     Claude Code renders it; wording this script does not know is treated
+  #     as informational (compatible).
+  #   - BLOCKED (never guess, never auto-recreate): an orphaned entry with
+  #     ≥1 compatible unclaimed live row that cannot be relinked
+  #     unambiguously. Auto-recreating those would add a THIRD copy next to
+  #     live duplicates from prior partial successes — they are surfaced for
+  #     manual resolution.
   #   - persists top-level .audit = {at, expected, alive, orphaned, relinked,
-  #     blocked, unknown, orphanKeys[], blockedKeys[]} for offline readers.
+  #     blocked, unknown, orphanKeys[], blockedKeys[], format, notes[]} for
+  #     offline readers, and clears .auditFailure.
   # stdout: "relinked key=… id=…" / "orphan key=… cron=…" /
-  #   "blocked key=… cron=… reason=ambiguous-live-match" lines, then one
-  #   "audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M" summary.
-  # Repair contract for callers: recreate ONLY "orphan key=" lines; report
-  #   "blocked key=" lines to the user; skip adopt-unknown while blocked>0.
+  #   "blocked key=… cron=… reason=ambiguous-live-match" / "note: …" lines,
+  #   then one "audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M"
+  #   summary.
+  # Repair contract for callers: recreate ONLY "orphan key=" lines (exact
+  #   arguments: writeback.sh recreate-args --key <key>); report "blocked
+  #   key=" lines to the user; skip adopt-unknown while blocked>0.
   # Exit 0 (report-only; orphans are data, not an error). Exit 4 on drift.
   acquire_lock
   if [[ ! -f "$REGISTRY" ]]; then
@@ -413,63 +556,56 @@ cmd_audit() {
   local input
   input=$(cat)
 
-  local stripped
-  stripped=$(printf '%s\n' "$input" | sed -e 's/[[:space:]]*$//' | grep -v '^$' || true)
-
-  local live_rows="[]"
-  if [[ -z "$stripped" ]]; then
+  if [[ -z "${input//[[:space:]]/}" ]]; then
     log_error "audit: blank stdin (expected CronList output or 'No scheduled jobs.')"
+    _record_audit_failure "blank input"
     echo "writeback.sh audit: blank input — pipe the FULL CronList output (or the literal 'No scheduled jobs.'). Nothing was persisted." >&2
     exit 4
   fi
 
-  if [[ "$stripped" != "No scheduled jobs." ]]; then
-    local line rows_jsonl=""
-    while IFS= read -r line; do
-      line="${line%$'\r'}"
-      [[ -z "${line//[[:space:]]/}" ]] && continue
-      if [[ "$line" =~ ^([0-9a-f]{8})\ —\ (.+)\ \((recurring|one-shot)\)\ \[(session-only|durable)\]:\ (.+)$ ]]; then
-        local task_id="${BASH_REMATCH[1]}"
-        local cron_expr="${BASH_REMATCH[2]}"
-        local kind="${BASH_REMATCH[3]}"
-        local cron_prompt="${BASH_REMATCH[5]}"
-        local rec="false"
-        [[ "$kind" == "recurring" ]] && rec="true"
-        rows_jsonl+=$(jq -nc --arg id "$task_id" --arg cron "$cron_expr" \
-          --arg prompt "$cron_prompt" --argjson recurring "$rec" \
-          '{id:$id,cron:$cron,prompt:$prompt,recurring:$recurring}')$'\n'
-      else
-        log_error "audit: harness shape drift: unparseable CronList line"
-        echo "writeback.sh audit: harness shape drift — a non-empty line did not match the CronList contract:" >&2
-        echo "  $line" >&2
-        echo "Nothing was persisted. See docs/crons.md." >&2
-        exit 4
-      fi
-    done <<< "$input"
-    live_rows=$(printf '%s' "$rows_jsonl" | jq -sc '.' 2>/dev/null || echo "[]")
+  local parsed
+  parsed=$(printf '%s\n' "$input" | _parse_cronlist 2>/dev/null || true)
+  if [[ -z "$parsed" ]]; then
+    log_error "audit: CronList parser failed"
+    echo "writeback.sh audit: could not parse the CronList output (jq failed). Nothing was persisted." >&2
+    exit 1
+  fi
+
+  local bad_count
+  bad_count=$(printf '%s' "$parsed" | jq '.bad | length')
+  if [[ "$bad_count" != "0" ]]; then
+    log_error "audit: harness shape drift: $bad_count unparseable CronList line(s)"
+    _record_audit_failure "unparseable CronList line"
+    echo "writeback.sh audit: harness shape drift — $bad_count non-empty line(s) matched neither CronList shape:" >&2
+    printf '%s' "$parsed" | jq -r '.bad[:3][] | "  " + .[:200]' >&2
+    echo "Nothing was persisted. See docs/crons.md (CronList contract)." >&2
+    exit 4
   fi
 
   local now
   now=$(iso_now)
   local updated
-  updated=$(jq --argjson live "$live_rows" --arg now "$now" '
-    def triple(e): {cron: e.cron, prompt: e.prompt, recurring: e.recurring};
+  updated=$(jq --argjson parsed "$parsed" --arg now "$now" "$JQ_CRONLIB"'
+    ($parsed.rows) as $live |
     ($live | map(.id)) as $liveIds |
+    def isLive($h): $h != null and ($liveIds | any(. == $h));
     ([.entries[].harnessTaskId | select(. != null)]) as $claimed |
     ([.entries[] | select(.paused == false and .tombstone == null)]) as $active |
-    ([$active[] | select((.harnessTaskId == null) or (.harnessTaskId as $h | ($liveIds | any(. == $h)) | not))]) as $orphans |
+    ([$active[] | select(isLive(.harnessTaskId) | not)]) as $orphans |
     ([$live[] | select(.id as $i | ($claimed | any(. == $i)) | not)]) as $unclaimed |
+    ($orphans | map(. as $e | {key: $e.key, cands: [$unclaimed[] | select(compatible(.; $e)) | .id]})) as $orphanCands |
+    ($unclaimed | map(. as $r | {id: $r.id, claimants: [$orphans[] | select(compatible($r; .)) | .key]})) as $rowClaims |
     .entries |= map(
       if (.paused == false and .tombstone == null) then
-        if ((.harnessTaskId != null) and (.harnessTaskId as $h | ($liveIds | any(. == $h)))) then
+        if isLive(.harnessTaskId) then
           .lastSeenAlive = $now
         else
-          triple(.) as $t |
-          ([$orphans[] | select(triple(.) == $t)]) as $twins |
-          ([$unclaimed[] | select(.cron == $t.cron and .prompt == $t.prompt and .recurring == $t.recurring)]) as $cands |
-          if (($twins | length) == 1 and ($cands | length) == 1) then
-            .harnessTaskId = $cands[0].id | .lastSeenAlive = $now | ._relinked = true
-          elif (($cands | length) >= 1) then
+          .key as $k |
+          (([$orphanCands[] | select(.key == $k)] | first | .cands) // []) as $cands |
+          if ($cands | length) == 1
+             and ((([$rowClaims[] | select(.id == $cands[0])] | first | .claimants) // []) | length) == 1 then
+            .harnessTaskId = $cands[0] | .lastSeenAlive = $now | ._relinked = true
+          elif ($cands | length) >= 1 then
             ._blocked = true
           else
             .
@@ -479,11 +615,12 @@ cmd_audit() {
     ) |
     ([.entries[] | select(.paused == false and .tombstone == null)]) as $activeAfter |
     ([$activeAfter[] | select(._blocked == true) | {key: .key, cron: .cron}]) as $blockedRows |
-    ([$activeAfter[] | select((._blocked != true) and ((.harnessTaskId == null) or (.harnessTaskId as $h | ($liveIds | any(. == $h)) | not))) | {key: .key, cron: .cron}]) as $orphanRows |
+    ([$activeAfter[] | select((._blocked != true) and (isLive(.harnessTaskId) | not)) | {key: .key, cron: .cron}]) as $orphanRows |
     ([.entries[].harnessTaskId | select(. != null)]) as $claimedAfter |
     ([$liveIds[] | select(. as $i | ($claimedAfter | any(. == $i)) | not)]) as $unknownIds |
     ([.entries[] | select(._relinked == true) | {key: .key, id: .harnessTaskId}]) as $relinked |
     .entries |= map(del(._relinked) | del(._blocked)) |
+    del(.auditFailure) |
     .audit = {
       at: $now,
       expected: ($activeAfter | length),
@@ -493,7 +630,11 @@ cmd_audit() {
       blocked: ($blockedRows | length),
       unknown: ($unknownIds | length),
       orphanKeys: ($orphanRows | map(.key)),
-      blockedKeys: ($blockedRows | map(.key))
+      blockedKeys: ($blockedRows | map(.key)),
+      format: (if ($live | length) == 0 then "empty"
+               elif ($live | all(.cron != null and (.nextRun == null) and (.truncated | not))) then "cron"
+               else "schedule-text" end),
+      notes: ($parsed.notes | unique)
     } |
     ._report = {orphanRows: $orphanRows, blockedRows: $blockedRows, relinked: $relinked, audit: .audit} |
     .updatedAt = $now
@@ -528,80 +669,114 @@ cmd_audit() {
     (.relinked[] | "relinked key=\(.key) id=\(.id)"),
     (.orphanRows[] | "orphan key=\(.key) cron=\"\(.cron)\""),
     (.blockedRows[] | "blocked key=\(.key) cron=\"\(.cron)\" reason=ambiguous-live-match"),
+    (.audit.notes[] | select(. == "scheduled-tasks-disabled") | "note: CronList says scheduled tasks are turned off in this session — listed jobs will not fire here"),
     "audit: alive=\(.audit.alive)/\(.audit.expected) orphaned=\(.audit.orphaned) relinked=\(.audit.relinked) blocked=\(.audit.blocked) unknown=\(.audit.unknown)"
   '
 }
 
 cmd_adopt_unknown() {
-  # Reads CronList output from stdin. For each alive task_id not in registry,
-  # inserts an entry as source=ad-hoc, adoptedAt=<now>.
+  # Reads CronList output from stdin (either shape). For each live task id
+  # not claimed by any registry entry, inserts an entry as source=ad-hoc,
+  # adoptedAt=<now> — but ONLY when the row can be replayed losslessly:
+  # the prompt is shown in full (not cut with "…") and the schedule is a
+  # cron expression or words that map back to one (dehumanize). Anything
+  # else is reported, never stored half-known: a guessed prompt or schedule
+  # would be re-created wrong on every later reconcile. Rows identical to an
+  # active entry (same cron + prompt) are skipped too — adopting them would
+  # cement a live duplicate.
+  # stdout: "adopted key=… cron=…" / "skipped id=… reason=…" lines, then
+  #   "adopt-unknown: adopted=A skipped=S".
+  # Exit 4 on drift (same strict parse as audit); blank input is a no-op.
   acquire_lock
   _ensure_registry
 
   local input
   input=$(cat)
-
-  if [[ "$input" == "No scheduled jobs." || -z "$input" ]]; then
+  if [[ -z "${input//[[:space:]]/}" ]]; then
     return 0
   fi
 
-  local now
-  now=$(iso_now)
-  local line_count=0
-  local matched_count=0
-
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    line_count=$((line_count + 1))
-
-    # Expected: <8hex> — <cron> (recurring|one-shot) [session-only|durable]: <prompt>
-    if [[ "$line" =~ ^([0-9a-f]{8})\ —\ (.+)\ \((recurring|one-shot)\)\ \[(session-only|durable)\]:\ (.+)$ ]]; then
-      matched_count=$((matched_count + 1))
-      local task_id="${BASH_REMATCH[1]}"
-      local cron_expr="${BASH_REMATCH[2]}"
-      local kind="${BASH_REMATCH[3]}"
-      local cron_prompt="${BASH_REMATCH[5]}"
-      local recurring_bool
-      [[ "$kind" == "recurring" ]] && recurring_bool="true" || recurring_bool="false"
-
-      if jq -e --arg id "$task_id" '.entries | any(.harnessTaskId == $id)' "$REGISTRY" >/dev/null; then
-        continue
-      fi
-
-      local key="harness-$task_id"
-      jq --arg key "$key" --arg id "$task_id" --arg cron "$cron_expr" \
-         --arg prompt "$cron_prompt" --arg recurring "$recurring_bool" \
-         --arg now "$now" '
-        .entries += [{
-          key: $key,
-          cron: $cron,
-          prompt: $prompt,
-          recurring: ($recurring == "true"),
-          source: "ad-hoc",
-          note: "Adopted from CronList",
-          createdAt: $now,
-          lastSeenAlive: $now,
-          harnessTaskId: $id,
-          paused: false,
-          tombstone: null,
-          adoptedAt: $now,
-          targetEpoch: null
-        }] |
-        .updatedAt = $now
-      ' "$REGISTRY" | write_atomic
-    fi
-  done <<< "$input"
-
-  # Format-drift guard: non-empty input but 0 matched → loud abort (Delta #8).
-  if [[ $line_count -gt 0 && $matched_count -eq 0 ]]; then
-    log_error "harness shape drift: CronList output did not match expected regex"
-    echo "writeback.sh adopt-unknown: harness shape drift — CronList output did not match expected format. See docs/crons.md." >&2
-    echo "Raw input: $input" >&2
+  local parsed
+  parsed=$(printf '%s\n' "$input" | _parse_cronlist 2>/dev/null || true)
+  if [[ -z "$parsed" ]]; then
+    log_error "adopt-unknown: CronList parser failed"
+    echo "writeback.sh adopt-unknown: could not parse the CronList output (jq failed)." >&2
+    exit 1
+  fi
+  if [[ "$(printf '%s' "$parsed" | jq '.bad | length')" != "0" ]]; then
+    log_error "harness shape drift: CronList output did not match either known shape"
+    echo "writeback.sh adopt-unknown: harness shape drift — CronList output did not match the expected format. Nothing was adopted. See docs/crons.md." >&2
+    printf '%s' "$parsed" | jq -r '.bad[:3][] | "  " + .[:200]' >&2
     exit 4
   fi
+  if [[ "$(printf '%s' "$parsed" | jq '.rows | length')" == "0" ]]; then
+    echo "adopt-unknown: adopted=0 skipped=0"
+    return 0
+  fi
+
+  local now updated
+  now=$(iso_now)
+  updated=$(jq --argjson parsed "$parsed" --arg now "$now" "$JQ_CRONLIB"'
+    ([.entries[].harnessTaskId | select(. != null)]) as $claimed |
+    ([.entries[] | select(.paused == false and .tombstone == null)]) as $active |
+    ([$parsed.rows[] | select(.id as $i | ($claimed | any(. == $i)) | not)]) as $unknown |
+    ($unknown | map(
+      . as $r |
+      ($r.cron // ($r.schedule | dehumanize)) as $cron |
+      ([$active[] | select(.recurring == $r.recurring and ((.cron // "") | _ws) == ($cron // "") and ((.prompt // "") | _ws) == ($r.prompt | _ws))] | first | .key) as $dup |
+      if $r.truncated then {id: $r.id, skip: "prompt-truncated-in-cronlist"}
+      elif ($r.prompt | startswith("[skipped here:")) then {id: $r.id, skip: "prompt-hidden-in-cronlist"}
+      elif ($r.prompt | test("\\S") | not) then {id: $r.id, skip: "prompt-empty"}
+      elif $cron == null then {id: $r.id, skip: "schedule-not-recoverable"}
+      elif $dup != null then {id: $r.id, skip: "duplicate-of-\($dup)"}
+      else {id: $r.id, entry: {
+        key: ("harness-" + $r.id),
+        cron: $cron,
+        prompt: $r.prompt,
+        recurring: $r.recurring,
+        source: "ad-hoc",
+        note: "Adopted from CronList",
+        createdAt: $now,
+        lastSeenAlive: $now,
+        harnessTaskId: $r.id,
+        paused: false,
+        tombstone: null,
+        adoptedAt: $now,
+        targetEpoch: null
+      }} end
+    )) as $plan |
+    ([$plan[] | select(.entry != null) | .entry]) as $new |
+    ([$new[].key]) as $newKeys |
+    .entries = ([.entries[] | select(.key as $k | ($newKeys | any(. == $k)) | not)] + $new) |
+    (if ($new | length) > 0 then .updatedAt = $now else . end) |
+    ._report = $plan
+  ' "$REGISTRY" 2>/dev/null || true)
+
+  if [[ -z "$updated" ]] || ! printf '%s' "$updated" \
+      | jq -e '.version == 1 and (.entries | type == "array") and has("_report")' >/dev/null 2>&1; then
+    log_error "adopt-unknown: transform produced invalid registry; write aborted"
+    echo "writeback.sh adopt-unknown: transform failed; registry left untouched" >&2
+    exit 1
+  fi
+
+  local report
+  report=$(printf '%s' "$updated" | jq -c '._report')
+  if printf '%s' "$report" | jq -e 'any(.[]; .entry != null)' >/dev/null 2>&1; then
+    printf '%s' "$updated" | jq 'del(._report)' | write_atomic
+  fi
+  printf '%s' "$report" | jq -r '
+    (.[] | select(.entry != null) | "adopted key=\(.entry.key) cron=\"\(.entry.cron)\""),
+    (.[] | select(.skip != null) | "skipped id=\(.id) reason=\(.skip)"),
+    "adopt-unknown: adopted=\([.[] | select(.entry != null)] | length) skipped=\([.[] | select(.skip != null)] | length)"
+  '
 }
 
 cmd_pause() {
+  # Records the pause FIRST and prints the task id that was linked, so the
+  # caller's CronDelete afterwards matches no entry (PostToolUse tombstones
+  # by harness id, and pause clears it). Legacy order (CronDelete, then
+  # pause) still works: a tombstone stamped by that CronDelete within the
+  # last 10 minutes is undone here, because pausing an entry means keeping it.
   local key=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -619,16 +794,25 @@ cmd_pause() {
     exit 1
   fi
 
-  local now
+  local previous
+  previous=$(jq -r --arg key "$key" '[.entries[] | select(.key == $key)][0].harnessTaskId // "none"' "$REGISTRY")
+
+  local now now_epoch
   now=$(iso_now)
-  jq --arg key "$key" --arg now "$now" '
+  now_epoch=$(date +%s)
+  jq --arg key "$key" --arg now "$now" --argjson nowE "$now_epoch" '
     .entries |= map(
       if .key == $key then
-        .paused = true | .harnessTaskId = null
+        .paused = true | .harnessTaskId = null |
+        (if .tombstone != null and .tombstoneReason == "cron-delete"
+            and ((($nowE - ((.tombstone | fromdateiso8601?) // 0)) | . >= 0 and . < 600)) then
+           .tombstone = null | del(.tombstoneReason)
+         else . end)
       else . end
     ) |
     .updatedAt = $now
   ' "$REGISTRY" | write_atomic
+  echo "paused key=$key previousTaskId=$previous"
 }
 
 cmd_resume() {
@@ -684,6 +868,38 @@ cmd_migration_mark() {
     .migration.openclawOffered = true |
     .updatedAt = $now
   ' "$REGISTRY" | write_atomic
+}
+
+cmd_recreate_args() {
+  # Prints the exact CronCreate arguments for one registry entry as a single
+  # JSON line: {"key","cron","prompt","recurring","durable":true}. The
+  # reconcile/heartbeat repair loops call this per orphan key, so prompts are
+  # copied verbatim from the registry (never from a truncated CronList line
+  # or retyped) and the SessionStart envelope no longer has to carry them.
+  # Read-only. Exit 1 if the key is unknown or tombstoned.
+  local key=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --key) key="$2"; shift 2;;
+      *) echo "recreate-args: unknown flag $1" >&2; exit 2;;
+    esac
+  done
+  [[ -z "$key" ]] && { echo "recreate-args: --key required" >&2; exit 2; }
+  [[ -f "$REGISTRY" ]] || { echo "recreate-args: no registry found" >&2; exit 1; }
+
+  local out
+  out=$(jq -c --arg key "$key" '
+    [.entries[] | select(.key == $key)] | first // empty
+    | if .tombstone != null then {tombstoned: true}
+      else {key, cron, prompt, recurring: (.recurring != false), durable: true} end
+  ' "$REGISTRY" 2>/dev/null || true)
+  if [[ -z "$out" ]]; then
+    echo "recreate-args: key '$key' not found in registry" >&2; exit 1
+  fi
+  if [[ "$out" == '{"tombstoned":true}' ]]; then
+    echo "recreate-args: key '$key' is tombstoned (deleted); do not re-create it" >&2; exit 1
+  fi
+  printf '%s\n' "$out"
 }
 
 cmd_prune_expired() {
@@ -810,6 +1026,7 @@ case "$SUBCMD" in
   resume)         cmd_resume "$@";;
   migration-mark) cmd_migration_mark "$@";;
   prune-expired)  cmd_prune_expired "$@";;
+  recreate-args)  cmd_recreate_args "$@";;
   ""|-h|--help)
     cat <<USAGE
 writeback.sh — sole writer for memory/crons.json
@@ -819,7 +1036,7 @@ Usage:
   writeback.sh upsert --source <src> --cron <expr> --prompt <p> --recurring <bool>
                       [--key <k>] [--harness-task-id <id>] [--note <n>]
                       [--target-epoch <epoch-seconds>]
-  writeback.sh tombstone {--key <k> | --harness-task-id <id>}
+  writeback.sh tombstone {--key <k> | --harness-task-id <id>} [--reason <r>]
   writeback.sh set-alive --key <k> --harness-task-id <id>
   writeback.sh adopt-unknown < <cronlist-output>
   writeback.sh audit < <cronlist-output>
@@ -827,6 +1044,7 @@ Usage:
   writeback.sh resume --key <k> [--harness-task-id <id>]
   writeback.sh migration-mark --value <imported|declined|auto-imported>
   writeback.sh prune-expired
+  writeback.sh recreate-args --key <k>     (one JSON line: exact CronCreate args)
 
 Env:
   CLAUDE_PROJECT_DIR  Root of the agent workspace (default: \$PWD).

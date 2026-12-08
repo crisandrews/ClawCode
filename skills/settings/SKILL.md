@@ -15,11 +15,7 @@ For ClaudeLive setup, ports, credentials, concurrency or disablement, use `/agen
 
 ## Show current settings
 
-If no argument given, read and display `agent-config.json`:
-
-```bash
-cat ${CLAUDE_PLUGIN_ROOT}/agent-config.json 2>/dev/null || echo '(no config — using defaults)'
-```
+If no argument given, call the MCP tool `agent_config(action='get')` and display its result. It masks secret-like values (`http.token`, API keys, passwords) — never `cat` the file to show it, that would put those secrets in the transcript.
 
 Show defaults:
 - Memory backend: **builtin** (SQLite + FTS5 + BM25 + temporal decay + MMR)
@@ -134,7 +130,7 @@ Controls how dated files (memory/YYYY-MM-DD.md) lose relevance over time:
 ## Modifying settings
 
 To change a setting:
-1. Read current `agent-config.json` with the `Read` tool (or treat as `{}` if it doesn't exist).
+1. Read current `agent-config.json` with the `Read` tool (or treat as `{}` if it doesn't exist). Never start from `agent_config get` output: its secrets are masked, and writing it back would replace them with placeholders.
 2. Compute the full updated object IN YOUR REASONING — preserve every other top-level key, only change the field(s) the user asked about.
 3. Write back via Bash heredoc with validate + atomic mv (NOT the `Write` tool — `agent-config.json` is on the always-on protected-paths list; direct `Write` is refused). Substitute `<FULL_UPDATED_JSON>` with your computed object:
    ```

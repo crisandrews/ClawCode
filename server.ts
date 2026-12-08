@@ -57,6 +57,12 @@ import {
 import { extractKeywords } from "./lib/keywords.ts";
 import { MemoryDB } from "./lib/memory-db.ts";
 import { QmdManager } from "./lib/qmd-manager.ts";
+import {
+  REDACTED_PREFIX,
+  containsRedactionPlaceholder,
+  redactConfigForDisplay,
+  redactValueForDisplay,
+} from "./lib/config-redact.ts";
 import { classifyAgentConfigKey } from "./lib/scope/agent-config-guard.ts";
 import { makeForegroundContext } from "./lib/scope/context.ts";
 import {
@@ -144,6 +150,9 @@ if (config.memory.backend === "qmd") {
     if (QmdManager.isAvailable(qmdCommand)) {
       qmdManager = new QmdManager(WORKSPACE, config);
       qmdManager.initialize();
+      // qmd only sees new memory after `qmd update` + `qmd embed`; keep the
+      // index fresh in the background (throttled, never blocks tool calls).
+      qmdManager.startAutoRefresh();
     }
   } catch {
     // QMD init failed — fall back to builtin silently
@@ -1510,11 +1519,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     if (action === "get") {
       const current = loadConfig(WORKSPACE);
+      // Display copy only: tokens, keys and passwords are masked so they never
+      // land in the transcript; the plugin keeps using the real values.
+      const shown = redactConfigForDisplay(current);
       return {
         content: [
           {
             type: "text",
-            text: `## Current Configuration\n\n\`\`\`json\n${JSON.stringify(current, null, 2)}\n\`\`\`\n\nTo change: \`agent_config(action='set', key='memory.backend', value='qmd')\`\nAfter changes: \`/mcp reconnect clawcode\``,
+            text: `## Current Configuration\n\n\`\`\`json\n${JSON.stringify(shown, null, 2)}\n\`\`\`\n\nSecret-like values (tokens, keys, passwords) are masked here; agent-config.json keeps the real values and the plugin uses them as-is. Never write this masked output back into agent-config.json.\n\nTo change: \`agent_config(action='set', key='memory.backend', value='qmd')\`\nAfter changes: \`/mcp reconnect clawcode\``,
           },
         ],
       };
@@ -1620,6 +1632,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           try { parsedValue = JSON.parse(value); } catch { /* keep as string */ }
         }
 
+        // A masked placeholder from `agent_config get` must never replace a
+        // real secret on disk.
+        if (containsRedactionPlaceholder(parsedValue)) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: the value for \`${key}\` contains a masked placeholder from agent_config get ("${REDACTED_PREFIX} …]"). Pass the real value, or leave the key unchanged.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+
         target[lastKey] = parsedValue;
         saveConfig(WORKSPACE, current);
 
@@ -1627,7 +1653,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           content: [
             {
               type: "text",
-              text: `Set \`${key}\` = \`${JSON.stringify(parsedValue)}\`\n\nRun \`/mcp reconnect clawcode\` to apply.`,
+              text: `Set \`${key}\` = \`${JSON.stringify(redactValueForDisplay(key, parsedValue))}\`\n\nRun \`/mcp reconnect clawcode\` to apply.`,
             },
           ],
         };

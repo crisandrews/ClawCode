@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # cron-posttool.sh — PostToolUse hook for CronCreate and CronDelete.
 # Captures ad-hoc cron creations into the registry automatically; tombstones
-# user-initiated deletes. Runs in strict guard mode:
+# deletes. Runs in strict guard mode:
 #
-#   - Recursion guard: skip if memory/.reconciling marker is fresh (<10 min).
+#   - Recursion guard (CronCreate ONLY): skip capture if memory/.reconciling
+#     is fresh (<10 min) — reconcile/import/resume replay registry crons and
+#     register them themselves. CronDelete is never suppressed: a delete is
+#     the user's intent, and a suppressed delete left the entry active so the
+#     next reconcile resurrected it. (PAUSE records the pause before its
+#     CronDelete, so that delete matches no entry.)
 #   - Idempotency: skip if harnessTaskId already tracked.
 #   - Non-blocking: any failure exits 0 silently.
 #
@@ -37,8 +42,8 @@ case "$TOOL_NAME" in
   *) exit 0 ;;
 esac
 
-# --- Recursion guard: suppress capture during SessionStart reconcile. ---
-if [[ -f "$RECONCILING_MARKER" ]]; then
+# --- Recursion guard: suppress CronCreate capture during reconcile/import. ---
+if [[ "$TOOL_NAME" == "CronCreate" && -f "$RECONCILING_MARKER" ]]; then
   marker_mtime=$(stat -c %Y "$RECONCILING_MARKER" 2>/dev/null || stat -f %m "$RECONCILING_MARKER" 2>/dev/null || echo 0)
   now=$(date +%s)
   age=$((now - marker_mtime))
@@ -63,14 +68,14 @@ if [[ "$TOOL_NAME" == "CronCreate" ]]; then
 
   # Extract 8hex task_id. The harness response shape changed across versions:
   #   v2.1.114+: tool_response is an object: {"id":"abc12345","humanSchedule":...,"durable":false}
-  #   v2.1.113-: tool_response is a string: "Scheduled <id> (<cron>)" or
-  #              "Scheduled recurring|one-shot job <id> ..."
+  #   v2.1.113-: tool_response is a string: "Scheduled <id> (<cron>)",
+  #              "Scheduled recurring job <id> ..." or "Scheduled one-shot task <id> ..."
   # Try object form first (modern), fall back to string regex (legacy).
   TASK_ID=$(printf '%s' "$PAYLOAD" | jq -r '.tool_response.id // empty' 2>/dev/null || true)
   if [[ -z "$TASK_ID" ]]; then
-    RESPONSE=$(printf '%s' "$PAYLOAD" | jq -r '.tool_response // empty' 2>/dev/null || true)
-    if [[ "$RESPONSE" =~ Scheduled[[:space:]]+((recurring|one-shot)[[:space:]]+job[[:space:]]+)?([0-9a-f]{8}) ]]; then
-      TASK_ID="${BASH_REMATCH[3]}"
+    RESPONSE=$(printf '%s' "$PAYLOAD" | jq -r '.tool_response | if type == "string" then . else tojson end' 2>/dev/null || true)
+    if [[ "$RESPONSE" =~ Scheduled[[:space:]]+((recurring|one-shot)[[:space:]]+(job|task)[[:space:]]+)?([0-9a-f]{8}) ]]; then
+      TASK_ID="${BASH_REMATCH[4]}"
     fi
   fi
   [[ -z "$TASK_ID" ]] && exit 0  # No task_id found → tool may have failed; do nothing.
@@ -131,19 +136,24 @@ elif [[ "$TOOL_NAME" == "CronDelete" ]]; then
   TASK_ID=$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.id // empty' 2>/dev/null || true)
   [[ -z "$TASK_ID" ]] && exit 0
 
-  # Tombstone only on successful delete. Same response-shape evolution as
-  # CronCreate: modern is object {"cancelled":true,...}, legacy is text
-  # containing the word "Cancelled". Accept either as success signal.
-  CANCELLED_FLAG=$(printf '%s' "$PAYLOAD" | jq -r '.tool_response.cancelled // false' 2>/dev/null || echo "false")
-  if [[ "$CANCELLED_FLAG" != "true" ]]; then
-    RESPONSE=$(printf '%s' "$PAYLOAD" | jq -r '.tool_response // empty' 2>/dev/null || true)
-    case "$RESPONSE" in
-      *Cancelled*) ;;
-      *) exit 0 ;;
-    esac
-  fi
+  # PostToolUse fires only after the tool succeeded (failures such as an
+  # unknown id go to PostToolUseFailure), so tombstone unless the response
+  # explicitly says the job was not cancelled. Response shapes seen so far:
+  #   current: {"id":"<id>"} (+ "endedLoopWakeup"), shown as "Cancelled job <id>."
+  #   earlier: {"cancelled":true,...} or text containing "Cancelled"
+  # Requiring one specific success shape is what silently stopped deletes
+  # from tombstoning when the harness switched to {"id":...}.
+  VERDICT=$(printf '%s' "$PAYLOAD" | jq -r --arg id "$TASK_ID" '
+    .tool_response as $r
+    | ($r | if type == "string" then . else tojson end) as $text
+    | if ($r | type) == "object" and (($r.cancelled == false) or ($r.error != null and $r.error != false)) then "failed"
+      elif ($r | type) == "object" and ($r.id != null) and ($r.id != $id) then "failed"
+      elif ($text | test("No scheduled job|not found|Cannot delete"; "i")) and ($text | test("Cancel+ed"; "i") | not) then "failed"
+      else "ok" end
+  ' 2>/dev/null || echo "ok")
+  [[ "$VERDICT" == "failed" ]] && exit 0
 
-  bash "$WRITEBACK" tombstone --harness-task-id "$TASK_ID" >/dev/null 2>&1 || exit 0
+  bash "$WRITEBACK" tombstone --harness-task-id "$TASK_ID" --reason cron-delete >/dev/null 2>&1 || exit 0
 fi
 
 exit 0

@@ -15,6 +15,7 @@ import os from "os";
 import path from "path";
 import http from "http";
 import { execSync } from "child_process";
+import { fileURLToPath } from "url";
 import { loadConfig, collectScopeConfigWarnings } from "./config.ts";
 import { MemoryDB } from "./memory-db.ts";
 import { QmdManager } from "./qmd-manager.ts";
@@ -197,6 +198,39 @@ export function checkMemoryDir(workspace: string): DiagnosticCheck {
   };
 }
 
+/**
+ * better-sqlite3 load failures (wrong Node ABI, missing prebuilt binary,
+ * wrong CPU architecture, module not installed) are dependency problems.
+ * Deleting memory/.memory.sqlite never fixes them — it only throws the
+ * index away — so they get their own advice.
+ */
+const SQLITE_NATIVE_ERROR_RE =
+  /NODE_MODULE_VERSION|compiled against a different Node\.js version|Could not locate the bindings file|Cannot find (?:module|package) ['"]?better-sqlite3|better_sqlite3\.node|ERR_DLOPEN_FAILED|Module did not self-register|No native build was found|invalid ELF header|wrong architecture|incompatible architecture|dlopen\(/i;
+
+export function classifySqliteError(message: string): "native-module" | "database" {
+  return SQLITE_NATIVE_ERROR_RE.test(message) ? "native-module" : "database";
+}
+
+/** Directory the plugin runs from (where its node_modules live). */
+export function pluginRootDir(): string {
+  return (
+    process.env.CLAUDE_PLUGIN_ROOT ||
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+  );
+}
+
+export function sqliteFailureHint(message: string, pluginRoot: string = pluginRootDir()): string {
+  if (classifySqliteError(message) === "native-module") {
+    return (
+      `better-sqlite3 cannot load its native binary under Node ${process.version} (ABI ${process.versions.modules}). ` +
+      `This is a dependency problem — do NOT delete memory/.memory.sqlite. ` +
+      `Reinstall the plugin dependencies with the Node that runs Claude Code: cd "${pluginRoot}" && npm install ` +
+      `(if it persists: rm -rf node_modules && npm install). better-sqlite3 13+ ships prebuilt binaries, so no compiler is needed. Then run /mcp.`
+    );
+  }
+  return "The index file looks damaged or unreadable: move memory/.memory.sqlite aside (or delete it) and run /mcp — it is rebuilt from memory/*.md";
+}
+
 export function checkSqlite(workspace: string): DiagnosticCheck {
   let db: MemoryDB | null = null;
   try {
@@ -209,12 +243,14 @@ export function checkSqlite(workspace: string): DiagnosticCheck {
       message: `integrity OK · ${stats.files} files, ${stats.chunks} chunks indexed`,
     };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const native = classifySqliteError(message) === "native-module";
     return {
       id: "sqlite",
       label: "SQLite",
       status: "error",
-      message: `failed to open: ${err instanceof Error ? err.message : String(err)}`,
-      hint: "Delete memory/.memory.sqlite and reload — it will rebuild",
+      message: `${native ? "native module failed to load" : "failed to open"}: ${message.split("\n")[0]}`,
+      hint: sqliteFailureHint(message),
     };
   } finally {
     try {
@@ -226,8 +262,9 @@ export function checkSqlite(workspace: string): DiagnosticCheck {
 export function checkQmd(workspace: string): DiagnosticCheck {
   let backend: string = "builtin";
   let qmdCommand: string = "qmd";
+  let cfg: ReturnType<typeof loadConfig> | null = null;
   try {
-    const cfg = loadConfig(workspace);
+    cfg = loadConfig(workspace);
     backend = cfg.memory.backend;
     qmdCommand = cfg.memory.qmd?.command ?? "qmd";
   } catch {
@@ -253,11 +290,65 @@ export function checkQmd(workspace: string): DiagnosticCheck {
     };
   }
 
+  // Collections must point at THIS workspace (a collection registered from
+  // the plugin directory indexes nothing the agent writes), and the index
+  // must have caught up with the memory files.
+  const parts = [`binary "${qmdCommand}" available`];
+  const problems: string[] = [];
+  const hints: string[] = [];
+  let checks: ReturnType<QmdManager["checkCollections"]> = [];
+  let newest = 0;
+  try {
+    const mgr = new QmdManager(workspace, cfg!);
+    checks = mgr.checkCollections();
+    newest = mgr.newestMemoryMtimeMs();
+  } catch {}
+  const wrong = checks.filter((c) => c.ok === false);
+  const memory = checks.find((c) => c.name === "memory");
+  if (memory?.ok) parts.push(`collection memory → ${memory.expected}`);
+  if (wrong.length > 0) {
+    problems.push(
+      wrong
+        .map((c) => (c.actual ? `collection "${c.name}" points at ${c.actual} (expected ${c.expected})` : `collection "${c.name}" missing`))
+        .join("; ")
+    );
+    hints.push("run /agent:doctor --fix to re-register the collections (or /mcp — startup repairs them)");
+  }
+
+  const state = QmdManager.readState(workspace);
+  const now = Date.now();
+  const successMs = Date.parse(state.lastSuccessAt ?? "");
+  const attemptMs = Date.parse(state.lastAttemptAt ?? "");
+  if (!Number.isNaN(successMs)) parts.push(`last refresh ${formatAge(now - successMs)} ago`);
+  else parts.push("never refreshed by ClawCode");
+  if (typeof state.pendingEmbeddings === "number" && state.pendingEmbeddings > 0) {
+    parts.push(`${state.pendingEmbeddings} awaiting embeddings`);
+  }
+  if (state.lastError && (Number.isNaN(successMs) || attemptMs >= successMs)) {
+    problems.push(`last refresh failed: ${state.lastError}`);
+    hints.push("check `qmd update` / `qmd embed` by hand, or raise memory.qmd.update.embedTimeoutMs");
+  }
+  const STALE_MS = 6 * 60 * 60 * 1000;
+  const behind = newest > 0 && newest > (state.indexedThroughMtimeMs ?? 0);
+  if (behind && (Number.isNaN(successMs) || now - successMs > STALE_MS)) {
+    problems.push(`memory changed ${formatAge(now - newest)} ago but the index is ${Number.isNaN(successMs) ? "not refreshed yet" : `${formatAge(now - successMs)} old`}`);
+    hints.push("the MCP server refreshes QMD automatically while it runs; /agent:doctor --fix forces a refresh now");
+  }
+
+  if (problems.length > 0) {
+    return {
+      id: "qmd",
+      label: "QMD",
+      status: "warn",
+      message: `${parts.join(" · ")} — ${problems.join(" · ")}`,
+      hint: [...new Set(hints)].join("; "),
+    };
+  }
   return {
     id: "qmd",
     label: "QMD",
     status: "ok",
-    message: `binary "${qmdCommand}" available`,
+    message: parts.join(" · "),
   };
 }
 
@@ -448,6 +539,18 @@ export function checkDreaming(workspace: string): DiagnosticCheck {
   };
 }
 
+/** Compact human age: 45s, 12m, 5h, 3d. */
+export function formatAge(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return "?";
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+}
+
 export function checkCronRegistry(workspace: string): DiagnosticCheck {
   const registryPath = path.join(workspace, "memory", "crons.json");
 
@@ -476,6 +579,7 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
       orphanKeys?: string[];
       blockedKeys?: string[];
     };
+    auditFailure?: { at?: string; reason?: string };
   };
   try {
     parsed = JSON.parse(fs.readFileSync(registryPath, "utf-8"));
@@ -506,8 +610,10 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
     harnessTaskId?: string | null;
   }>;
 
+  // Disjoint buckets, counted like the SessionStart envelope: a paused entry
+  // that was later deleted is tombstoned, not paused.
   const active = entries.filter((e) => !e.tombstone && !e.paused).length;
-  const paused = entries.filter((e) => e.paused).length;
+  const paused = entries.filter((e) => e.paused && !e.tombstone).length;
   const tombstoned = entries.filter((e) => e.tombstone).length;
 
   // Stale tombstones: older than 30 days.
@@ -527,12 +633,41 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
 
   // Last persisted audit (written by `writeback.sh audit` — the mechanical
   // CronList-vs-registry diff). Doctor stays offline: it reports the stored
-  // result, it does not call CronList itself. Orphaned commitments are the
-  // issue-#32 failure mode (registry says alive, harness fires nothing), so
-  // they warn regardless of how old the audit is — staleness is part of the
-  // message, not an excuse.
+  // result, it does not call CronList itself. The stored result is only as
+  // current as its timestamp, so its age is always shown; orphans in an old
+  // audit are reported as "as of <date>" instead of "not firing", and a
+  // newer failed attempt (CronList format drift / blank input) is reported
+  // as such — the stored numbers predate it and may no longer be true.
   const audit = parsed.audit;
+  const auditAtMs = typeof audit?.at === "string" ? Date.parse(audit.at) : NaN;
   const auditAt = typeof audit?.at === "string" ? audit.at.slice(0, 16) : null;
+  const auditAge = Number.isNaN(auditAtMs) ? null : now - auditAtMs;
+  const failure = parsed.auditFailure;
+  const failureAtMs = typeof failure?.at === "string" ? Date.parse(failure.at) : NaN;
+  const failedSinceAudit =
+    !Number.isNaN(failureAtMs) && (Number.isNaN(auditAtMs) || failureAtMs > auditAtMs);
+  const STALE_AUDIT_MS = 24 * 60 * 60 * 1000;
+  const auditStale = auditAge !== null && auditAge > STALE_AUDIT_MS;
+  const auditLabel = auditAt ? `last audit ${auditAt} (${formatAge(auditAge)} ago)` : "never audited";
+
+  if (failedSinceAudit) {
+    const stored =
+      audit && auditAt
+        ? `stored result ${audit.alive ?? "?"}/${audit.expected ?? "?"} alive` +
+          (typeof audit.orphaned === "number" && audit.orphaned > 0 ? `, ${audit.orphaned} orphaned` : "") +
+          ` is from ${auditAt} (${formatAge(auditAge)} ago) and may be stale`
+        : "no successful audit stored";
+    return {
+      id: "cron-registry",
+      label: "Cron registry",
+      status: "warn",
+      message: `${parts.join(" · ")} — audit FAILING since ${String(failure?.at).slice(0, 16)} (${formatAge(now - failureAtMs)} ago): ${failure?.reason ?? "unknown reason"}; ${stored}`,
+      hint:
+        "CronList output could not be checked, so self-healing of expired reminders is paused. Run /agent:crons list to retry; " +
+        "if it still exits 4, update ClawCode and report the unrecognized CronList line",
+    };
+  }
+
   const orphaned = typeof audit?.orphaned === "number" ? audit.orphaned : 0;
   const blocked = typeof audit?.blocked === "number" ? audit.blocked : 0;
   if (audit && (orphaned > 0 || blocked > 0)) {
@@ -542,7 +677,11 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
         : "";
     const problems = [
       ...(orphaned > 0
-        ? [`${orphaned} ORPHANED (${fmtKeys(audit.orphanKeys)}) — not firing`]
+        ? [
+            auditStale
+              ? `${orphaned} orphaned as of that audit (${fmtKeys(audit.orphanKeys)}) — re-check, may be outdated`
+              : `${orphaned} ORPHANED (${fmtKeys(audit.orphanKeys)}) — not firing`,
+          ]
         : []),
       ...(blocked > 0
         ? [
@@ -554,7 +693,7 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
       id: "cron-registry",
       label: "Cron registry",
       status: "warn",
-      message: `${parts.join(" · ")} — last audit ${auditAt ?? "?"}: ${problems.join(" · ")}`,
+      message: `${parts.join(" · ")} — ${auditLabel}: ${problems.join(" · ")}`,
       hint:
         orphaned > 0
           ? "run /agent:crons reconcile to re-create orphans (heartbeat also self-heals them)" +
@@ -567,11 +706,21 @@ export function checkCronRegistry(workspace: string): DiagnosticCheck {
 
   if (audit && auditAt) {
     parts.push(
-      `last audit ${auditAt}: ${audit.alive ?? "?"}/${audit.expected ?? "?"} alive` +
+      `${auditLabel}: ${audit.alive ?? "?"}/${audit.expected ?? "?"} alive` +
         (typeof audit.unknown === "number" && audit.unknown > 0
           ? ` · ${audit.unknown} live-but-unregistered (adopt pending)`
           : "")
     );
+    if (auditStale) {
+      return {
+        id: "cron-registry",
+        label: "Cron registry",
+        status: "warn",
+        message: `${parts.join(" · ")} — audit is stale`,
+        hint:
+          "the heartbeat audits every beat, so an old audit means it is not running (its cron may have expired): run /agent:crons reconcile",
+      };
+    }
   } else {
     parts.push("not yet audited (runs on reconcile/heartbeat/list)");
   }
@@ -1787,11 +1936,52 @@ function fixSqliteSync(workspace: string): FixResult {
       message: `indexed ${result.indexed}, unchanged ${result.unchanged}, removed ${result.removed}`,
     };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     return {
       id: "sqlite",
       applied: false,
-      message: `sync failed: ${err instanceof Error ? err.message : String(err)}`,
+      message:
+        `sync failed: ${message.split("\n")[0]}` +
+        (classifySqliteError(message) === "native-module" ? ` — ${sqliteFailureHint(message)}` : ""),
     };
+  }
+}
+
+/**
+ * QMD backend only: re-point plugin-managed collections at this workspace
+ * and force one refresh (`qmd update` + `qmd embed`). Waits up to
+ * `waitMs`; a longer embed keeps running in the background.
+ */
+async function fixQmd(workspace: string, waitMs = 60_000): Promise<FixResult> {
+  let cfg: ReturnType<typeof loadConfig>;
+  try {
+    cfg = loadConfig(workspace);
+  } catch {
+    return { id: "qmd", applied: false, message: "config unreadable" };
+  }
+  if (cfg.memory.backend !== "qmd") return { id: "qmd", applied: false, message: "backend is not qmd" };
+  if (!QmdManager.isAvailable(cfg.memory.qmd?.command ?? "qmd")) {
+    return { id: "qmd", applied: false, message: "qmd binary not available" };
+  }
+  try {
+    const mgr = new QmdManager(workspace, cfg);
+    const checks = mgr.ensureCollections();
+    const bad = checks.filter((c) => c.ok === false).map((c) => c.name);
+    const refresh = mgr.refresh({ force: true, reason: "doctor-fix" });
+    const outcome = await Promise.race([
+      refresh,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), waitMs).unref?.()),
+    ]);
+    const collections = bad.length > 0 ? `collections still wrong: ${bad.join(", ")}` : "collections point at this workspace";
+    if (outcome === null) return { id: "qmd", applied: true, message: `${collections}; refresh still running in the background` };
+    if (!outcome.ran) return { id: "qmd", applied: bad.length === 0, message: `${collections}; refresh skipped (${outcome.skipped})` };
+    return {
+      id: "qmd",
+      applied: outcome.ok === true,
+      message: `${collections}; ${outcome.ok ? "re-indexed and embedded" : `refresh failed: ${outcome.error}`}`,
+    };
+  } catch (err) {
+    return { id: "qmd", applied: false, message: `failed: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
 
@@ -1837,6 +2027,7 @@ export async function runDoctorFix(
   const fixes: FixResult[] = [];
   fixes.push(fixMemoryDir(workspace));
   fixes.push(fixSqliteSync(workspace));
+  fixes.push(await fixQmd(workspace));
   fixes.push(fixStaleBootstrap(workspace));
 
   const postCheck = await runDoctor(workspace);

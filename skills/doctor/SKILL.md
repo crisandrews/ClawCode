@@ -49,7 +49,7 @@ Call `CronList()` and pipe its FULL output (verbatim, including a literal `No sc
 printf '%s\n' "<full CronList output>" | bash "$CLAUDE_PLUGIN_ROOT/skills/crons/writeback.sh" audit
 ```
 
-(Exit 4 = CronList format drift — remember it and report it as its own ⚠️ line in Step 4.) Keep the CronList output for Step 4.
+(Exit 4 = CronList output it could not parse, or blank input — remember it and report it as its own ⚠️ line in Step 4; the card will also show the audit as failing.) Keep the CronList output for Step 4.
 
 ### Step 3 — Run the MCP tool
 
