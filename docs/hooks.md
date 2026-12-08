@@ -9,9 +9,21 @@ ClawCode hooks into Claude Code's lifecycle events to inject identity, flush mem
 **What it does:**
 1. Checks for `BOOTSTRAP.md` — if present, this is a first-run; triggers the bootstrap ritual
 2. Injects identity by reading `SOUL.md`, `IDENTITY.md`, and `USER.md` into the conversation context
-3. Reconciles the cron registry (`memory/crons.json`): seeds the default heartbeat (*/30 min) and dreaming (3 AM) entries, prunes expired one-shot reminders, and emits an envelope instructing the agent to recreate any registry cron missing from the harness — see [crons.md](crons.md) for the full lifecycle
+3. Reconciles the cron registry (`memory/crons.json`): seeds the default heartbeat (*/30 min) and dreaming (3 AM) entries, retires one-shot reminders that fired or expired, lists the ones that never fired (Claude Code was closed at their time) for the agent to report, and emits an envelope instructing the agent to recreate any registry cron missing from the harness — see [crons.md](crons.md) for the full lifecycle
 
 This is how the agent "wakes up as itself" every session. Without this hook, Claude would start as a generic assistant with no personality.
+
+## UserPromptSubmit
+
+**When:** Every submitted prompt — typed, from a messaging channel, or a scheduled task firing (Claude Code submits a cron's prompt as a turn).
+
+**What it does:** `hooks/cron-fired.sh` hands the prompt to `writeback.sh mark-fired`. When it is the prompt of a due one-shot reminder in `memory/crons.json`, the entry gets `firedAt` and is retired, so the plugin can tell a reminder that went out from one that never did (see [crons.md](crons.md#one-shot-fire-tracking-fired-vs-missed)). Silent (this event's output would be added to the conversation), never blocks a prompt, and writes nothing for ordinary prompts.
+
+## PostToolUse (cron tools)
+
+**When:** After `CronCreate`, `CronDelete` or `CronList` succeeds.
+
+**What it does:** `hooks/cron-posttool.sh` captures ad-hoc `CronCreate` calls into the registry and tombstones on `CronDelete`. On `CronList` it retires done one-shots, audits the tool's structured result against the registry (`writeback.sh audit`), lists missed reminders, and returns the summary to the agent next to the CronList output (`[clawcode] CronList auto-audit …`) — so the heartbeat and `/agent:crons list` only call `CronList` instead of pasting its output into a shell command.
 
 ## PreCompact
 
