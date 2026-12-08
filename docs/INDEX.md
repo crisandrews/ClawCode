@@ -33,6 +33,7 @@ Master index of every capability. The agent reads this first when it needs to re
 | Watchdog | [watchdog.md](watchdog.md) | — (installed via recipe) | not installed | External probe every 5 min + restart on failure; opt-in via `recipes/watchdog/` |
 | Voice (TTS + STT) | [voice.md](voice.md) | `voice.enabled` | `false` | Speak text, transcribe audio — backends: sag, elevenlabs, openai-tts, say, whisper |
 | QMD backend | [qmd.md](qmd.md) | `memory.backend: "qmd"` | builtin | External semantic search via qmd |
+| Browser and Mac control | [computer.md](computer.md) | `computer.mode` (record written by the skill) | off | `/agent:computer setup\|status\|disable`: integrated (Claude in Chrome + computer use, approvals in person) or separate (own Chrome over CDP + Playwright MCP, private Peekaboo; no approvals), or both; macOS |
 
 ## Release verification
 

@@ -1,6 +1,6 @@
 # Privacy Policy
 
-_Last updated: 2026-05-14_
+_Last updated: 2026-11-26_
 
 ClawCode is a local-first plugin for [Claude Code](https://claude.com/claude-code). It runs entirely on the user's machine. This document explains what data the plugin handles, where it is stored, and which third-party services it may contact — but only when the user explicitly enables them.
 
@@ -21,6 +21,7 @@ Typical local artifacts:
 - `memory/*.md` and `memory/MEMORY.md` — searchable notes written by the agent during conversations.
 - `memory/.memory.sqlite` — local SQLite database used for memory indexing and recall. Created with mode `0o600`; parent `memory/` directory created with mode `0o700`. **When channel-scope is armed (e.g. WhatsApp paired and `/agent:scope` enabled), this database also stores chat identifiers (JIDs) under `chunks.source_chat_id` so per-chat scope filters can run** — see "Channel-scope storage" below.
 - `HEARTBEAT.md` — local heartbeat log.
+- Browser and Mac control (opt-in, `/agent:computer`, macOS): the separate setup keeps the agent's own Chrome profile — including the cookies and logins you enter in it — under `~/.clawcode/browser/<slug>/` (mode `0o700`), Chrome logs under `~/.clawcode/logs/`, and a LaunchAgent in `~/Library/LaunchAgents/`. Screen captures are written only where the agent asks Peekaboo to write them.
 - `logs/` and `conversations/` — optional local transcripts of CLI, WebChat, and messaging-channel sessions.
 - `.claude/settings.json`, `.claude/hooks.json`, cron definitions — local configuration.
 - `~/.claude/agent/scope-trust/<workspace-fingerprint>/<channel>-owner` — out-of-band trust marker created by the user via `/agent:scope wizard` (Bash-prompted). Empty file; presence + ownership = consent that this machine can act with owner privileges for the named channel in THIS workspace. Created with mode `0o600` under a fingerprint subdir (mode `0o700`). As of 1.7.0 trust is per-workspace: granting in workspace A does NOT silently unlock workspace B. Pre-1.7 releases used a global path; legacy files are now ignored — re-run the wizard per workspace after upgrading.
@@ -105,6 +106,7 @@ When enabled, data sent to these services is governed by the respective provider
 | Video analysis | Google Gemini | Video content submitted by the user |
 | Messaging channels | WhatsApp, Telegram, Discord, iMessage, Slack (via separate MCP plugins) | Messages the user sends or receives through those channels |
 | Community skills | GitHub | Repository fetches during skill installation |
+| Browser and Mac control (setup) | npm registry, GitHub releases | Package downloads (playwright-core, @playwright/mcp, @steipete/peekaboo) and, if chosen, the Peekaboo.app release; afterwards the agent's Chrome talks to the sites the agent visits like any browser |
 
 Local alternatives (`say`, local Whisper, no-channel mode) are available for users who prefer to avoid remote services.
 
@@ -118,6 +120,8 @@ Two optional features open local network endpoints. Both are **disabled by defau
 - **Webhooks** — inbound webhook receiver. Also requires a token when exposed beyond localhost.
 
 Neither feature initiates outbound calls to the plugin author.
+
+The separate browser setup (`/agent:computer`, opt-in) makes the agent's Chrome listen for the Chrome DevTools Protocol on `127.0.0.1:<port>`. The port is loopback-only but unauthenticated: any local process can drive that browser profile. `/agent:computer disable` removes it.
 
 ## 6. User-provided content and responsibility
 

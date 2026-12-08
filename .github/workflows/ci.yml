@@ -28,7 +28,8 @@ jobs:
       # images — fail loudly here rather than mid-run if that ever changes.
       - run: jq --version
       # Shell entrypoints must at least parse on both platforms.
-      - run: bash -n hooks/*.sh skills/crons/writeback.sh bin/cron-from.sh
+      - run: bash -n hooks/*.sh skills/crons/writeback.sh bin/cron-from.sh skills/computer/scripts/computer.sh
       - run: npm test
       - run: npm run test:live
       - run: npm run test:core
+      - run: npm run test:computer

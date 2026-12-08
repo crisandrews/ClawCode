@@ -58,6 +58,7 @@ Coming from OpenClaw? `/agent:import` brings your agent's personality, memory, s
 - **[Dreaming](#dreaming)** — nightly 3-phase consolidation (Light → REM → Deep) with 6 weighted signals. Promotes important memories to long-term storage.
 - **[Language adaptation](#how-it-works)** — detects the user's language and responds in kind. Switch mid-conversation and the agent switches too. Commands, status cards, and errors all adapt.
 - **[Voice](#voice)** — TTS via sag, ElevenLabs, OpenAI, macOS `say`. STT via local Whisper or OpenAI API.
+- **[Browser and Mac control](#browser-and-mac-control)** — guided choice between the integrated tools (Claude in Chrome + computer use, approvals in person) and the agent's own Chrome + Peekaboo (no approvals, works from any channel), or both. macOS.
 - **[WebChat](#webchat)** — browser chat UI with SSE real-time delivery. Conversation logs in JSONL + Markdown (same format as WhatsApp).
 - **[Slash commands everywhere](#messaging-channels)** — `/status`, `/help`, `/whoami`, `/new`, `/compact` work from CLI, WhatsApp, Telegram, Discord — same commands, formatting adapts per platform.
 - **[Smart import from OpenClaw](#importing-agents)** — 3-tier classifier (GREEN/YELLOW/RED) for skills and crons. Step-by-step wizard with clickable options. Skipped items go to a backlog with recovery notes.
@@ -73,6 +74,7 @@ Coming from OpenClaw? `/agent:import` brings your agent's personality, memory, s
 
 - [Node.js](https://nodejs.org/) v22+
 - Windows: Claude Code must be run from inside [WSL2](docs/wsl2.md) (not native PowerShell / cmd).
+- Optional, macOS: Google Chrome and Node.js 22+ for the separate browser + Peekaboo option of [`/agent:computer`](#browser-and-mac-control).
 
 ## [Quick Setup](#quick-setup)
 
@@ -226,6 +228,28 @@ Slash commands work from any channel — `/status`, `/help`, `/whoami`, `/new`, 
 
 Full details: [`docs/channels.md`](docs/channels.md)
 
+### [Browser and Mac control](#browser-and-mac-control)
+
+Let the agent use a web browser and Mac apps. `/agent:computer setup` explains two ways to do it and installs the one you pick, or both:
+
+| | **A — Integrated** | **B — Separate, autonomous** |
+| --- | --- | --- |
+| How | Claude in Chrome (your own Chrome) + built-in computer use | The agent's own Chrome profile, started by a LaunchAgent with a local CDP port and driven by Playwright, plus a private Peekaboo 4.9.10 for Mac apps (the way OpenClaw agents work) |
+| Pros | Native, well integrated, Anthropic safeguards | No approvals: works from WhatsApp, Telegram or remotely, unattended |
+| Cons | Some approvals must be given in person: computer use approves each app per session, only in the terminal (not relayed to channels or Remote Control); Claude in Chrome asks per site | No per-site gate; page text can attempt prompt injection; any local process can use the CDP port; you log in by hand (the agent never types passwords); the agent asks before irreversible actions; the screen is shared and must stay unlocked |
+
+Why both: A is the safer path when you are at the terminal, and B exists because those approvals can't be given from your phone. A common choice is both: B for autonomous work, A as the fallback.
+
+```
+/agent:computer setup     # explains A vs B, one question at a time
+/agent:computer status
+/agent:computer disable   # keeps the agent's Chrome profile unless you ask
+```
+
+Computer use and option B are macOS-only. The setup is idempotent, never replaces a Peekaboo already on your PATH, verifies Peekaboo's signature (and, for the optional Peekaboo.app, the release checksum and notarization), and writes the agent's browser/Mac rules into `AGENTS.md`. On macOS, `/agent:create` and `/agent:import` offer it at the end.
+
+Full details: [`docs/computer.md`](docs/computer.md)
+
 ### [Channel scope](#channel-scope)
 
 When the agent indexes messaging-channel logs into its memory (WhatsApp via `claude-whatsapp`), it can apply per-channel scope filtering so the agent only sees what the operator is allowed to see — mirroring the upstream plugin's own access governance.
@@ -291,7 +315,7 @@ Full details: [`docs/http-bridge.md`](docs/http-bridge.md)
 
 ### [Diagnostics](#diagnostics)
 
-`/agent:doctor` runs 11 health checks: config validity, identity files, memory directory, SQLite integrity, QMD availability, bootstrap state, HTTP bridge, messaging plugins, dreaming, cron registry, jq availability. Returns a ✅/⚠️/❌ card. Use `--fix` to auto-repair safe issues (create missing `memory/`, reindex SQLite, remove stale `BOOTSTRAP.md`).
+`/agent:doctor` runs 11 health checks: config validity, identity files, memory directory, SQLite integrity, QMD availability, bootstrap state, HTTP bridge, messaging plugins, dreaming, cron registry, jq availability — plus browser/Mac control when set up (LaunchAgent, CDP, Playwright MCP, Peekaboo). Returns a ✅/⚠️/❌ card. Use `--fix` to auto-repair safe issues (create missing `memory/`, reindex SQLite, remove stale `BOOTSTRAP.md`).
 
 Full details: [`docs/doctor.md`](docs/doctor.md)
 
@@ -325,6 +349,7 @@ Full details: [`docs/crons.md`](docs/crons.md)
 | `/agent:channels` | Messaging channel status and launch command |
 | `/agent:service install\|status\|uninstall\|logs` | Always-on background service |
 | `/agent:voice status\|setup` | TTS / STT backends |
+| `/agent:computer setup\|status\|disable` | Browser and Mac control: integrated (Claude in Chrome + computer use) or separate (own Chrome + Playwright, private Peekaboo), or both |
 | `/agent:messaging` | Set up WhatsApp, Telegram, Discord, iMessage, Slack |
 | `/agent:crons` / `/agent:reminders` | Manage reminders: list, add, delete, pause, reconcile, import |
 | `/agent:heartbeat` | Memory consolidation and periodic checks |
