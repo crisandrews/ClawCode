@@ -84,7 +84,9 @@ ensure_memory_dir() {
 # result as JSON, {"jobs": [{"id", "cron", "humanSchedule", "prompt",
 # "recurring", "durable", "nextFireAt"}, …]} (or a bare array of jobs), with
 # the raw cron and the FULL prompt — hooks/cron-posttool.sh pipes that here,
-# so the model no longer has to paste the text listing into `audit`. Input
+# so the model no longer has to paste the text listing into `audit`.
+# "recurring" is there (true) for recurring jobs only: Claude Code leaves it
+# out for one-shots, so anything but true is a one-shot. Input
 # whose first character is "{" or "[" is read as JSON; a job without a string
 # id, schedule or prompt (or any other shape) is drift, exactly like an
 # unparseable text line.
@@ -160,7 +162,7 @@ def parse_cronjobs:
             id: $j.id,
             schedule: (($j.cron // $j.humanSchedule) | _ws),
             cron: (if (($j.cron // "") | type) == "string" and ($j.cron // "" | cron_shaped) then ($j.cron | _ws) else null end),
-            recurring: ($j.recurring != false),
+            recurring: ($j.recurring == true),
             tag: (if $j.durable == true then "durable" else null end),
             nextRun: ($j.nextFireAt // null),
             prompt: $j.prompt,
@@ -211,10 +213,13 @@ def compatible($r; $e): ($r.recurring == $e.recurring) and _sched_ok($r; $e) and
 # not started (absent, or not a readable timestamp).
 def _tracking_since:
   (.firedTracking | objects | .since | strings | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601?) // null;
-# A one-shot is due once its targetEpoch is at most 180 s away: Claude Code
-# runs one-shots set for :00 or :30 up to 90 s early. Entries without a
-# targetEpoch (created before it existed) cannot be checked and count as due.
-def _due($now): ((.targetEpoch // null) == null) or (.targetEpoch <= ($now + 180));
+# How early a one-shot may fire: Claude Code runs one-shots set for :00 or
+# :30 up to 90 s early; twice that, to be safe.
+def _early_s: 180;
+# A one-shot is due once its targetEpoch is at most _early_s away. Entries
+# without a targetEpoch (created before it existed) cannot be checked and
+# count as due.
+def _due($now): ((.targetEpoch // null) == null) or (.targetEpoch <= ($now + _early_s));
 # The registry entry a submitted prompt ($raw, as typed or fired) fired, or
 # null. Candidates: unfired, unpaused one-shots — active, or already retired
 # as missed — whose prompt equals the submitted one (whitespace-insensitive).
@@ -1010,6 +1015,24 @@ cmd_migration_mark() {
   ' "$REGISTRY" | write_atomic
 }
 
+cmd_live_ids() {
+  # The task ids of a CronList result (stdin, either harness shape or the
+  # structured result — see "CronList parsing"), comma-separated, for
+  # `prune-expired --keep-ids`. Exit 4 when the input is blank or is not
+  # entirely a CronList listing this script recognizes — the rule `audit`
+  # applies — so the caller can skip pruning: ids missing from an unknown
+  # shape would let prune-expired retire a one-shot that is still queued
+  # behind a busy turn as missed. Read-only, no lock.
+  [[ $# -eq 0 ]] || { echo "live-ids: takes no flags (CronList output on stdin)" >&2; exit 2; }
+  local input parsed
+  input=$(cat)
+  _is_blank "$input" && exit 4
+  parsed=$(printf '%s\n' "$input" | _parse_cronlist 2>/dev/null || true)
+  [[ -n "$parsed" ]] || exit 4
+  printf '%s' "$parsed" | jq -e '(.bad | length) == 0' >/dev/null 2>&1 || exit 4
+  printf '%s' "$parsed" | jq -r '[.rows[].id] | join(",")'
+}
+
 cmd_recreate_args() {
   # Prints the exact CronCreate arguments for one registry entry as a single
   # JSON line: {"key","cron","prompt","recurring","durable":true}. The
@@ -1055,16 +1078,19 @@ cmd_prune_expired() {
   #   fired   — firedAt is set (hooks/cron-fired.sh saw Claude Code submit
   #             its prompt; mark-fired normally retires it on the spot):
   #             retired, "pruned key=… fired=<at>".
-  #   missed  — its targetEpoch passed, it never fired, and it came due
-  #             after fire tracking began (.firedTracking.since, stamped
-  #             the first time hooks/cron-fired.sh ran): retired with
-  #             tombstoneReason=missed and missedAt, "missed key=…".
+  #   missed  — its targetEpoch passed, it never fired, and fire tracking
+  #             (.firedTracking.since, stamped the first time
+  #             hooks/cron-fired.sh ran) covered every moment it could have
+  #             fired — from _early_s before its targetEpoch on, since a
+  #             one-shot can run early, in a session that may not have had
+  #             the hook yet: retired with tombstoneReason=missed and
+  #             missedAt, "missed key=…".
   #             Claude Code does not catch up a one-shot whose time passed
   #             while it was closed, so these are reminders the user never
   #             got; `missed` lists them until the user has been told.
-  #   expired — its targetEpoch passed but it came due before fire tracking
-  #             began, or tracking has not begun (no evidence either way):
-  #             retired as before, "pruned key=…".
+  #   expired — its targetEpoch passed but it could have fired before fire
+  #             tracking began, or tracking has not begun (no evidence
+  #             either way): retired as before, "pruned key=…".
   # All three are tombstoned, so no reconcile or repair can resurrect them.
   #
   # --keep-ids <id,id,…>: task ids that are live in the harness right now
@@ -1099,14 +1125,14 @@ cmd_prune_expired() {
 
   # --- 1. Done one-shots (authoritative, zero heuristics) ---
   local plan
-  plan=$(jq -c --argjson now "$now_epoch" --argjson since "$since_epoch" --argjson keep "$keep_json" '
+  plan=$(jq -c --argjson now "$now_epoch" --argjson since "$since_epoch" --argjson keep "$keep_json" "$JQ_CRONLIB"'
     [ .entries[]
       | select(.paused == false and .tombstone == null and .recurring == false)
       | select(((.firedAt // null) != null)
                or ((.harnessTaskId // null) as $h | ($h != null and ($keep | any(. == $h))) | not))
       | if (.firedAt // null) != null then {key, kind: "fired", firedAt}
         elif (.targetEpoch // null) != null and .targetEpoch < $now then
-          if $since != null and .targetEpoch >= $since then {key, kind: "missed", targetEpoch}
+          if $since != null and (.targetEpoch - _early_s) >= $since then {key, kind: "missed", targetEpoch}
           else {key, kind: "expired"} end
         else empty end
     ]
@@ -1410,6 +1436,7 @@ case "$SUBCMD" in
   migration-mark) cmd_migration_mark "$@";;
   prune-expired)  cmd_prune_expired "$@";;
   recreate-args)  cmd_recreate_args "$@";;
+  live-ids)       cmd_live_ids "$@";;
   mark-fired)     cmd_mark_fired "$@";;
   missed)         cmd_missed "$@";;
   ""|-h|--help)
@@ -1430,6 +1457,7 @@ Usage:
   writeback.sh migration-mark --value <imported|declined|auto-imported>
   writeback.sh prune-expired [--keep-ids <live task ids, comma-separated>]
   writeback.sh recreate-args --key <k>     (one JSON line: exact CronCreate args)
+  writeback.sh live-ids < <cronlist-output>   (task ids for --keep-ids; exit 4 on drift)
   writeback.sh mark-fired < <UserPromptSubmit payload>   (hooks/cron-fired.sh)
   writeback.sh missed [--grace <sec>] [--show <k>] [--ack <k>]... [--ack-all]
 

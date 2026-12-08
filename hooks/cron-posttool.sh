@@ -67,14 +67,13 @@ if [[ "$TOOL_NAME" == "CronList" ]]; then
   else
     # Ids live in this very listing: a one-shot still listed is queued, not
     # missed, even if its time passed (it waits for the current turn to end).
-    LIVE_IDS=$(printf '%s' "$PAYLOAD" | jq -r '
-      .tool_response
-      | if type == "object" and ((.jobs // null) | type) == "array" then [.jobs[] | (.id? // empty) | strings]
-        elif type == "array" then [.[] | (.id? // empty) | strings]
-        elif type == "string" then [split("\n")[] | (capture("^(?<id>[0-9a-f]{8}) ").id? // empty)]
-        else [] end
-      | join(",")' 2>/dev/null || true)
-    bash "$WRITEBACK" prune-expired --keep-ids "$LIVE_IDS" >/dev/null 2>&1 || true
+    # They come from the parser `audit` uses, and only from a listing it
+    # fully recognizes: with ids missing from a shape it does not know, a
+    # queued one-shot would be retired as missed, so such a listing prunes
+    # nothing (and the audit below reports the drift).
+    if LIVE_IDS=$(printf '%s' "$LISTING" | bash "$WRITEBACK" live-ids 2>/dev/null); then
+      bash "$WRITEBACK" prune-expired --keep-ids "$LIVE_IDS" >/dev/null 2>&1 || true
+    fi
     AUDIT_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/clawcode-audit.XXXXXX" 2>/dev/null || echo "")
     if [[ -n "$AUDIT_ERR_FILE" ]]; then
       AUDIT_OUT=$(printf '%s' "$LISTING" | bash "$WRITEBACK" audit 2>"$AUDIT_ERR_FILE")

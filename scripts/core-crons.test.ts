@@ -682,13 +682,17 @@ test("once tracking has started, a reminder that comes due while Claude Code is 
   const w = oneShots(t);
   assert.equal(w.sessionStart("startup").code, 0);
   assert.equal(w.fire("made-up prompt in a session that loaded the fire hook").code, 0);
-  const sinceEpoch = Date.parse(w.trackingSince()!) / 1000;
-  // Due a second after tracking began: one fires (the hook sees its prompt),
-  // the other comes due after Claude Code was closed.
-  w.oneShot("delivered", "Made-up reminder that fires", sinceEpoch + 1, "f0000001");
-  w.oneShot("lost", "Made-up reminder nobody was there to fire", sinceEpoch + 1, "f0000002");
-  const waitMs = (sinceEpoch + 2) * 1000 - Date.now(); // until both are strictly past due
-  if (waitMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  assert.ok(w.trackingSince());
+  // Say that session began an hour ago. Ten minutes in, two reminders came
+  // due: one fired (the hook saw its prompt), the other came due after
+  // Claude Code was closed.
+  const sinceEpoch = w.now - 3600;
+  const file = path.join(w.ws, "memory", "crons.json");
+  const reg = w.registry() as Registry & FireTracking;
+  reg.firedTracking = { since: isoSeconds(sinceEpoch * 1000) };
+  fs.writeFileSync(file, JSON.stringify(reg, null, 2));
+  w.oneShot("delivered", "Made-up reminder that fires", sinceEpoch + 600, "f0000001");
+  w.oneShot("lost", "Made-up reminder nobody was there to fire", sinceEpoch + 600, "f0000002");
   assert.equal(w.fire("Made-up reminder that fires").code, 0);
   assert.equal(w.entry("delivered")!.tombstoneReason, "fired");
 
@@ -700,6 +704,24 @@ test("once tracking has started, a reminder that comes due while Claude Code is 
   assert.equal(lost.tombstoneReason, "missed");
   assert.ok(lost.missedAt);
   assert.match(checkCronRegistry(w.ws).message, /1 missed reminder\(s\) not yet reported \(lost\)/);
+});
+
+test("a one-shot that may have fired early, before tracking began, is never reported as missed", (t) => {
+  // Claude Code runs one-shots set for :00/:30 up to 90 s early: one due at
+  // 12:30 can run at 12:28:30 in a session without the fire hook, and after a
+  // restart at 12:29 the first prompt (12:29:10) starts tracking. Only a
+  // one-shot whose earliest possible run came after that can be missed.
+  const w = tracked(t);
+  const since = Date.parse(w.trackingSince()!) / 1000;
+  w.oneShot("ran-early-unseen", "Made-up reminder that ran early in the old session", since + 100, "a1000001");
+  w.oneShot("really-missed", "Made-up reminder due well after tracking began", since + 600, "a1000002");
+  const prune = w.wb(["prune-expired"]);
+  assert.equal(prune.code, 0, prune.err);
+  assert.match(prune.out, /^pruned key=ran-early-unseen$/m);
+  assert.match(prune.out, /^missed key=really-missed /m);
+  assert.equal(w.entry("ran-early-unseen")!.tombstoneReason, "expired");
+  assert.equal(w.entry("ran-early-unseen")!.missedAt ?? null, null);
+  assert.equal(w.entry("really-missed")!.tombstoneReason, "missed");
 });
 
 test("missed --ack-all acknowledges what the listing shows, and old misses age out", (t) => {
@@ -827,16 +849,21 @@ test("the CronList hook also takes a text result, and reports what it cannot aud
   assert.match(empty, /^audit: alive=0\/5 orphaned=5 /m);
   assert.equal(w.registry().audit.format, "empty");
 
+  // A one-shot past its time but possibly still queued: an unrecognized
+  // listing cannot say, so the hook must not prune it as missed.
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal(w.wb(["upsert", "--key", "queued", "--harness-task-id", "9c9c9c9c", "--source", "ad-hoc", "--cron", "5 7 7 7 *", "--prompt", "Made-up queued reminder", "--recurring", "false", "--target-epoch", String(now - 600)]).code, 0);
   const before = w.registry();
-  for (const weird of [{ tasks: [] }, { jobs: [{ id: "abc", cron: "* * * * *" }] }]) {
+  for (const weird of [{ tasks: [] }, { jobs: [{ id: "abc", cron: "* * * * *" }] }, `${CURRENT_CRONLIST}\nan unexpected line`]) {
     const r = w.posttool(cronListCall(weird));
     assert.equal(r.code, 0, "never blocks the tool call");
     const ctx = JSON.parse(r.out).hookSpecificOutput.additionalContext;
     assert.match(ctx, /auto-audit FAILED \(exit 4/);
-    assert.match(ctx, /unrecognized CronList (result|job)/);
+    if (typeof weird !== "string") assert.match(ctx, /unrecognized CronList (result|job)/);
   }
   const after = w.registry();
-  assert.deepEqual(after.entries, before.entries, "nothing persisted on drift");
+  assert.deepEqual(after.entries, before.entries, "nothing persisted or pruned on drift");
+  assert.equal(w.entry("queued")!.tombstone, null);
   assert.deepEqual(after.audit, before.audit);
   assert.match(after.auditFailure.reason, /unparseable/);
 
@@ -861,6 +888,38 @@ test("audit and adopt-unknown read CronList's structured result losslessly", (t)
   const drift = w.wb(["audit"], "{\"jobs\": [{\"id\": 7}]}");
   assert.equal(drift.code, 4);
   assert.match(drift.err, /harness shape drift/);
+});
+
+test("live-ids reads task ids only from a listing it fully recognizes", (t) => {
+  const w = workspace(t);
+  assert.deepEqual(w.wb(["live-ids"], JSON.stringify({ jobs: [job("2fff8a50", "*/30 * * * *", "Run /agent:heartbeat"), job("9a9a9a9a", "0 7 7 7 *", "x")] })), { code: 0, out: "2fff8a50,9a9a9a9a\n", err: "" });
+  assert.equal(w.wb(["live-ids"], CURRENT_CRONLIST).out, "2fff8a50,fdcc4831,d6a48f77,6bf70155,f81ea967\n");
+  assert.equal(w.wb(["live-ids"], "No scheduled jobs.").out, "\n");
+  for (const drift of ["", JSON.stringify({ tasks: [] }), JSON.stringify({ jobs: [{ id: 7 }] }), `${CURRENT_CRONLIST}\nan unexpected line`]) {
+    assert.equal(w.wb(["live-ids"], drift).code, 4, drift.slice(0, 40));
+  }
+  assert.equal(w.wb(["live-ids", "--x"]).code, 2);
+});
+
+test("a structured CronList job without \"recurring\" is a one-shot, the way Claude Code sends one", (t) => {
+  // Current Claude Code includes "recurring": true for recurring jobs and
+  // leaves the key out for one-shots.
+  const oneShotJob = (id: string, cron: string, prompt: string) => {
+    const j: Record<string, unknown> = job(id, cron, prompt);
+    delete j.recurring;
+    return j;
+  };
+  const w = workspace(t);
+  // Relinked: an unrecorded one-shot entry matches its live job.
+  w.upsert("one-week-review", "21 15 2 12 *", "One-week review reminder for the fixture plan", { recurring: false });
+  const audit = w.wb(["audit"], JSON.stringify({ jobs: [oneShotJob("f81ea967", "21 15 2 12 *", "One-week review reminder for the fixture plan")] }));
+  assert.equal(audit.code, 0, audit.err);
+  assert.match(audit.out, /^relinked key=one-week-review id=f81ea967$/m);
+  // Adopted as a one-shot, never as a cron that repeats every year.
+  const adopt = w.wb(["adopt-unknown"], JSON.stringify({ jobs: [oneShotJob("c1c1c1c1", "13 10 9 12 *", "Made-up one-shot created outside the registry")] }));
+  assert.equal(adopt.code, 0, adopt.err);
+  assert.match(adopt.out, /^adopted key=harness-c1c1c1c1 /m);
+  assert.equal(w.entry("harness-c1c1c1c1")!.recurring, false);
 });
 
 test("hooks.json sends CronList results to the cron PostToolUse hook", () => {

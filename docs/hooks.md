@@ -23,7 +23,7 @@ This is how the agent "wakes up as itself" every session. Without this hook, Cla
 
 **When:** After `CronCreate`, `CronDelete` or `CronList` succeeds.
 
-**What it does:** `hooks/cron-posttool.sh` captures ad-hoc `CronCreate` calls into the registry and tombstones on `CronDelete`. On `CronList` it retires done one-shots, audits the tool's structured result against the registry (`writeback.sh audit`), lists missed reminders, and returns the summary to the agent next to the CronList output (`[clawcode] CronList auto-audit …`) — so the heartbeat and `/agent:crons list` only call `CronList` instead of pasting its output into a shell command.
+**What it does:** `hooks/cron-posttool.sh` captures ad-hoc `CronCreate` calls into the registry and tombstones on `CronDelete`. On `CronList` it retires done one-shots (sparing any the listing still shows, and only when it recognizes the whole listing), audits the tool's structured result against the registry (`writeback.sh audit`), lists missed reminders, and returns the summary to the agent next to the CronList output (`[clawcode] CronList auto-audit …`) — so the heartbeat and `/agent:crons list` only call `CronList` instead of pasting its output into a shell command.
 
 ## PreCompact
 
