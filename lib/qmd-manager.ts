@@ -5,9 +5,18 @@
  * QMD is a local-first search tool that handles its own embeddings
  * via node-llama-cpp. No API keys needed.
  * https://github.com/tobi/qmd
+ *
+ * Index freshness: qmd only sees files when `qmd update` re-indexes its
+ * collections, and vector search only finds them after `qmd embed`.
+ * `startAutoRefresh()` runs both (throttled, off the event loop) whenever
+ * memory files change, so new daily logs reach memory_search without a
+ * restart. `ensureCollections()` also re-points the plugin-managed
+ * collections when they reference another directory (qmd 2.x reads
+ * `collection add <path> --name <name> --mask <glob>`; the older
+ * `add <name> <path> --pattern` form registered `<cwd>/<name>` instead).
  */
 
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import type { AgentConfig } from "./config.ts";
@@ -20,6 +29,77 @@ const DEFAULT_SEARCH_MODE = "vsearch";
 const DEFAULT_MAX_RESULTS = 6;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_SNIPPET_CHARS = 700;
+const DEFAULT_REFRESH_INTERVAL_MS = 5 * 60_000;
+const MIN_REFRESH_INTERVAL_MS = 10_000;
+const DEFAULT_DEBOUNCE_MS = 10_000;
+const DEFAULT_EMBED_TIMEOUT_MS = 5 * 60_000;
+const UPDATE_TIMEOUT_MS = 2 * 60_000;
+const COLLECTION_TIMEOUT_MS = 10_000;
+const MAX_SCANNED_FILES = 5_000;
+const STATE_FILE = "refresh-state.json";
+const LOCK_DIR = "refresh.lock";
+
+export interface QmdCollectionSpec {
+  name: string;
+  path: string;
+  mask: string;
+}
+
+export interface QmdCollectionCheck {
+  name: string;
+  expected: string;
+  /** Path qmd reports for the collection; null when missing or unknown. */
+  actual: string | null;
+  /** true = points at `expected`; false = missing or elsewhere; null = could not check. */
+  ok: boolean | null;
+  detail?: string;
+}
+
+export interface QmdRefreshState {
+  lastAttemptAt?: string;
+  lastSuccessAt?: string;
+  lastError?: string | null;
+  lastReason?: string;
+  lastDurationMs?: number;
+  /** Content hashes qmd reported as still needing vectors after the last run. */
+  pendingEmbeddings?: number | null;
+  /** Newest memory-file mtime (ms) covered by the last successful refresh. */
+  indexedThroughMtimeMs?: number;
+  collections?: QmdCollectionCheck[];
+  collectionsCheckedAt?: string;
+  repairs?: Array<{ at: string; name: string; from: string | null; to: string }>;
+}
+
+export interface QmdRefreshResult {
+  ran: boolean;
+  skipped?: "throttled" | "unchanged" | "locked" | "stopped";
+  ok?: boolean;
+  error?: string;
+  pendingEmbeddings?: number | null;
+}
+
+/** "30s" / "5m" / "1h" / "250ms" / number (ms) → ms; undefined when unparseable. */
+export function parseDurationMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  if (typeof value !== "string") return undefined;
+  const m = value.trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  switch ((m[2] ?? "ms").toLowerCase()) {
+    case "h": return n * 3_600_000;
+    case "m": return n * 60_000;
+    case "s": return n * 1000;
+    default: return n;
+  }
+}
+
+function realOrResolved(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
 
 export class QmdManager {
   private command: string;
@@ -30,6 +110,18 @@ export class QmdManager {
   private qmdHome: string;
   private extraPaths: string[];
   private initialized = false;
+  private refreshIntervalMs: number;
+  private debounceMs: number;
+  private embedTimeoutMs: number;
+  private inFlight: Promise<QmdRefreshResult> | null = null;
+  private rerunRequested = false;
+  private lastAttemptMs = 0;
+  private stopped = false;
+  private autoStarted = false;
+  private watchers: fs.FSWatcher[] = [];
+  private debounceTimer: NodeJS.Timeout | null = null;
+  private deferredTimer: NodeJS.Timeout | null = null;
+  private periodicTimer: NodeJS.Timeout | null = null;
 
   constructor(pluginRoot: string, config: AgentConfig) {
     this.pluginRoot = pluginRoot;
@@ -37,6 +129,13 @@ export class QmdManager {
     this.searchMode = config.memory.qmd?.searchMode ?? DEFAULT_SEARCH_MODE;
     this.maxResults = config.memory.qmd?.limits?.maxResults ?? DEFAULT_MAX_RESULTS;
     this.timeoutMs = config.memory.qmd?.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const update = config.memory.qmd?.update;
+    this.refreshIntervalMs = Math.max(
+      MIN_REFRESH_INTERVAL_MS,
+      parseDurationMs(update?.interval) ?? DEFAULT_REFRESH_INTERVAL_MS
+    );
+    this.debounceMs = parseDurationMs(update?.debounceMs) ?? DEFAULT_DEBOUNCE_MS;
+    this.embedTimeoutMs = parseDurationMs(update?.embedTimeoutMs) ?? DEFAULT_EMBED_TIMEOUT_MS;
     this.extraPaths = (config.memory.extraPaths || []).map((p) => {
       if (p.startsWith("~/")) return path.join(process.env.HOME || "", p.slice(2));
       return path.resolve(p);
@@ -61,58 +160,138 @@ export class QmdManager {
     }
   }
 
+  /** Read the persisted refresh state of a workspace (doctor / status). */
+  static readState(workspace: string): QmdRefreshState {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(workspace, ".qmd", STATE_FILE), "utf-8"));
+    } catch {
+      return {};
+    }
+  }
+
+  /** Collections this agent's memory needs, with the paths they must point at. */
+  desiredCollections(): QmdCollectionSpec[] {
+    const specs: QmdCollectionSpec[] = [];
+    const memoryDir = path.join(this.pluginRoot, "memory");
+    if (fs.existsSync(memoryDir)) specs.push({ name: "memory", path: memoryDir, mask: "**/*.md" });
+    if (fs.existsSync(path.join(this.pluginRoot, "MEMORY.md"))) {
+      specs.push({ name: "root-memory", path: this.pluginRoot, mask: "MEMORY.md" });
+    }
+    // Extra collections (e.g., whatsapp logs). Only .md — not the .jsonl
+    // duplicates claude-whatsapp writes next to them.
+    for (const extraPath of this.extraPaths) {
+      if (!fs.existsSync(extraPath)) continue;
+      specs.push({ name: `extra-${path.basename(extraPath)}`, path: extraPath, mask: "**/*.md" });
+    }
+    return specs;
+  }
+
+  /** Where qmd says a collection points: string, null (missing) or undefined (could not tell). */
+  private collectionPath(name: string): string | null | undefined {
+    let out = "";
+    try {
+      out = this.runQmd(["collection", "show", name], { timeout: COLLECTION_TIMEOUT_MS, withStderr: true });
+    } catch {
+      return undefined;
+    }
+    const m = out.match(/^\s*Path:\s*(.+?)\s*$/m);
+    if (m) return m[1];
+    if (/not found/i.test(out)) return null;
+    return undefined;
+  }
+
+  /** Validate the plugin-managed collections without changing anything. */
+  checkCollections(): QmdCollectionCheck[] {
+    return this.desiredCollections().map((spec) => {
+      const expected = realOrResolved(spec.path);
+      const actual = this.collectionPath(spec.name);
+      if (actual === undefined) {
+        return { name: spec.name, expected, actual: null, ok: null, detail: "could not read the collection from qmd" };
+      }
+      if (actual === null) return { name: spec.name, expected, actual: null, ok: false, detail: "collection missing" };
+      const ok = realOrResolved(actual) === expected;
+      return { name: spec.name, expected, actual, ok, ...(ok ? {} : { detail: `points at ${actual}` }) };
+    });
+  }
+
   /**
-   * Initialize QMD: create directories, add collections, run initial update.
+   * Make every plugin-managed collection exist and point at this agent's
+   * directories; re-register any that points elsewhere. Only the names this
+   * manager owns (memory, root-memory, extra-<dir>) are touched.
+   */
+  ensureCollections(): QmdCollectionCheck[] {
+    this.ensureHome();
+    const now = new Date().toISOString();
+    const repairs: NonNullable<QmdRefreshState["repairs"]> = [];
+    const checks = this.desiredCollections().map((spec) => {
+      const expected = realOrResolved(spec.path);
+      const actual = this.collectionPath(spec.name);
+      const add = () =>
+        this.runQmd(["collection", "add", spec.path, "--name", spec.name, "--mask", spec.mask], {
+          timeout: UPDATE_TIMEOUT_MS,
+          withStderr: true,
+        });
+      try {
+        if (actual === undefined) {
+          // Cannot inspect (older qmd?) — register; an "already exists" error is fine.
+          add();
+          return { name: spec.name, expected, actual: null, ok: null, detail: "could not read the collection from qmd" } as QmdCollectionCheck;
+        }
+        if (actual !== null && realOrResolved(actual) === expected) {
+          return { name: spec.name, expected, actual, ok: true } as QmdCollectionCheck;
+        }
+        if (actual !== null) this.runQmd(["collection", "remove", spec.name], { timeout: COLLECTION_TIMEOUT_MS, withStderr: true });
+        add();
+        const after = this.collectionPath(spec.name);
+        const ok = typeof after === "string" ? realOrResolved(after) === expected : after === undefined ? null : false;
+        if (actual !== null && ok) repairs.push({ at: now, name: spec.name, from: actual, to: spec.path });
+        return {
+          name: spec.name,
+          expected,
+          actual: typeof after === "string" ? after : null,
+          ok,
+          ...(ok ? {} : { detail: actual === null ? "could not create the collection" : `still points at ${after ?? actual}` }),
+        } as QmdCollectionCheck;
+      } catch (err) {
+        return { name: spec.name, expected, actual: actual ?? null, ok: null, detail: `qmd error: ${err instanceof Error ? err.message : String(err)}` } as QmdCollectionCheck;
+      }
+    });
+    this.writeState((s) => ({
+      ...s,
+      collections: checks,
+      collectionsCheckedAt: now,
+      ...(repairs.length > 0 ? { repairs: [...(s.repairs ?? []), ...repairs].slice(-20) } : {}),
+    }));
+    return checks;
+  }
+
+  /**
+   * Initialize QMD: create directories and make sure the collections point
+   * at this agent's memory. Indexing/embedding is left to refresh() so the
+   * MCP server is not blocked at startup.
    */
   initialize(): void {
     if (this.initialized) return;
-
-    // Create QMD home directories
-    const xdgConfig = path.join(this.qmdHome, "xdg-config");
-    const xdgCache = path.join(this.qmdHome, "xdg-cache");
-    fs.mkdirSync(xdgConfig, { recursive: true });
-    fs.mkdirSync(xdgCache, { recursive: true });
-
-    // Add memory collection (may already exist — ignore errors)
-    const memoryDir = path.join(this.pluginRoot, "memory");
-    if (fs.existsSync(memoryDir)) {
-      try {
-        this.runQmd(["collection", "add", "memory", memoryDir, "--pattern", "**/*.md"]);
-      } catch {
-        // Collection may already exist — OK
-      }
-    }
-
-    // Add root MEMORY.md if exists
-    const rootMemory = path.join(this.pluginRoot, "MEMORY.md");
-    if (fs.existsSync(rootMemory)) {
-      try {
-        this.runQmd(["collection", "add", "root-memory", this.pluginRoot, "--pattern", "MEMORY.md"]);
-      } catch {
-        // Collection may already exist — OK
-      }
-    }
-
-    // Add extra collections (e.g., whatsapp logs)
-    for (const extraPath of this.extraPaths) {
-      if (!fs.existsSync(extraPath)) continue;
-      const name = `extra-${path.basename(extraPath)}`;
-      try {
-        // Only index .md (not .jsonl duplicates from claude-whatsapp)
-        this.runQmd(["collection", "add", name, extraPath, "--pattern", "**/*.md"]);
-      } catch {
-        // Collection may already exist — OK
-      }
-    }
-
-    // Run initial update (non-blocking — embeddings may take time)
+    this.ensureHome();
     try {
-      this.runQmd(["update"], { timeout: 30_000 });
+      this.ensureCollections();
     } catch {
-      // Update failures are non-fatal
+      // Collection problems surface through /agent:doctor; search still works on what exists.
     }
-
     this.initialized = true;
+  }
+
+  private ensureHome(): void {
+    fs.mkdirSync(path.join(this.qmdHome, "xdg-config"), { recursive: true });
+    fs.mkdirSync(path.join(this.qmdHome, "xdg-cache"), { recursive: true });
+  }
+
+  private qmdEnv(): NodeJS.ProcessEnv {
+    return {
+      ...process.env,
+      XDG_CONFIG_HOME: path.join(this.qmdHome, "xdg-config"),
+      XDG_CACHE_HOME: path.join(this.qmdHome, "xdg-cache"),
+    };
   }
 
   /**
@@ -120,16 +299,10 @@ export class QmdManager {
    */
   private runQmd(
     args: string[],
-    options?: { timeout?: number; input?: string }
+    options?: { timeout?: number; input?: string; withStderr?: boolean }
   ): string {
-    const env = {
-      ...process.env,
-      XDG_CONFIG_HOME: path.join(this.qmdHome, "xdg-config"),
-      XDG_CACHE_HOME: path.join(this.qmdHome, "xdg-cache"),
-    };
-
     const result = spawnSync(this.command, args, {
-      env,
+      env: this.qmdEnv(),
       timeout: options?.timeout ?? this.timeoutMs,
       input: options?.input,
       stdio: ["pipe", "pipe", "pipe"],
@@ -140,8 +313,273 @@ export class QmdManager {
       throw new Error(`QMD error: ${result.error.message}`);
     }
 
-    return result.stdout ?? "";
+    return (result.stdout ?? "") + (options?.withStderr ? `\n${result.stderr ?? ""}` : "");
   }
+
+  /** Async qmd call for long work (update/embed): never blocks the event loop. */
+  private runQmdAsync(
+    args: string[],
+    timeoutMs: number
+  ): Promise<{ code: number | null; output: string; timedOut: boolean }> {
+    return new Promise((resolve) => {
+      let output = "";
+      let timedOut = false;
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(this.command, args, { env: this.qmdEnv(), stdio: ["ignore", "pipe", "pipe"] });
+      } catch (err) {
+        resolve({ code: null, output: err instanceof Error ? err.message : String(err), timedOut: false });
+        return;
+      }
+      const keep = (chunk: Buffer) => {
+        output = (output + chunk.toString("utf-8")).slice(-20_000);
+      };
+      child.stdout?.on("data", keep);
+      child.stderr?.on("data", keep);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGTERM");
+      }, timeoutMs);
+      timer.unref?.();
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        resolve({ code: null, output: `${output}\n${err.message}`, timedOut });
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, output, timedOut });
+      });
+    });
+  }
+
+  private statePath(): string {
+    return path.join(this.qmdHome, STATE_FILE);
+  }
+
+  private writeState(mutate: (s: QmdRefreshState) => QmdRefreshState): void {
+    try {
+      this.ensureHome();
+      const next = mutate(QmdManager.readState(this.pluginRoot));
+      const tmp = `${this.statePath()}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
+      fs.renameSync(tmp, this.statePath());
+    } catch {
+      // State is advisory (throttle + doctor); never fail a refresh over it.
+    }
+  }
+
+  /** Newest mtime among the files the collections index (bounded scan). */
+  newestMemoryMtimeMs(): number {
+    let newest = 0;
+    let seen = 0;
+    const visit = (dir: string, depth: number) => {
+      if (seen > MAX_SCANNED_FILES || depth > 8) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith(".")) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) visit(full, depth + 1);
+        else if (entry.isFile() && entry.name.endsWith(".md")) {
+          seen++;
+          try {
+            newest = Math.max(newest, fs.statSync(full).mtimeMs);
+          } catch {}
+        }
+      }
+    };
+    for (const spec of this.desiredCollections()) {
+      if (spec.mask === "MEMORY.md") {
+        try {
+          newest = Math.max(newest, fs.statSync(path.join(spec.path, "MEMORY.md")).mtimeMs);
+        } catch {}
+      } else {
+        visit(spec.path, 0);
+      }
+    }
+    return newest;
+  }
+
+  /** Cross-process lock so two sessions on one workspace never index at once. */
+  private acquireLock(): boolean {
+    const lock = path.join(this.qmdHome, LOCK_DIR);
+    const maxAge = this.embedTimeoutMs + UPDATE_TIMEOUT_MS + 60_000;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        fs.mkdirSync(lock);
+        try {
+          fs.writeFileSync(path.join(lock, "owner"), `${process.pid} ${Date.now()}\n`);
+        } catch {}
+        return true;
+      } catch {
+        let stale = false;
+        try {
+          const [pid, started] = fs.readFileSync(path.join(lock, "owner"), "utf-8").trim().split(/\s+/).map(Number);
+          let alive = true;
+          try {
+            process.kill(pid, 0);
+          } catch (err) {
+            alive = (err as NodeJS.ErrnoException).code === "EPERM";
+          }
+          stale = !alive || !Number.isFinite(started) || Date.now() - started > maxAge;
+        } catch {
+          try {
+            stale = Date.now() - fs.statSync(lock).mtimeMs > maxAge;
+          } catch {
+            stale = true;
+          }
+        }
+        if (!stale) return false;
+        try {
+          fs.rmSync(lock, { recursive: true, force: true });
+        } catch {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  private releaseLock(): void {
+    try {
+      fs.rmSync(path.join(this.qmdHome, LOCK_DIR), { recursive: true, force: true });
+    } catch {}
+  }
+
+  /**
+   * Re-index (`qmd update`) and embed (`qmd embed`) when memory changed.
+   * Throttled to one run per `memory.qmd.update.interval` (default 5m): a
+   * request inside the window is deferred to its end, concurrent requests
+   * share one run, and unchanged memory is skipped unless `force`.
+   */
+  refresh(opts: { force?: boolean; reason?: string } = {}): Promise<QmdRefreshResult> {
+    if (this.stopped) return Promise.resolve({ ran: false, skipped: "stopped" });
+    if (this.inFlight) {
+      this.rerunRequested = true;
+      return this.inFlight;
+    }
+    const state = QmdManager.readState(this.pluginRoot);
+    const lastAttempt = Math.max(this.lastAttemptMs, Date.parse(state.lastAttemptAt ?? "") || 0);
+    const elapsed = Date.now() - lastAttempt;
+    if (!opts.force && elapsed < this.refreshIntervalMs) {
+      this.scheduleDeferred(this.refreshIntervalMs - elapsed);
+      return Promise.resolve({ ran: false, skipped: "throttled" });
+    }
+    const newest = this.newestMemoryMtimeMs();
+    const pending = typeof state.pendingEmbeddings === "number" && state.pendingEmbeddings > 0;
+    const failed = !!state.lastError;
+    const covered = typeof state.indexedThroughMtimeMs === "number" && newest <= state.indexedThroughMtimeMs;
+    if (!opts.force && state.lastSuccessAt && covered && !pending && !failed) {
+      return Promise.resolve({ ran: false, skipped: "unchanged" });
+    }
+    if (!this.acquireLock()) return Promise.resolve({ ran: false, skipped: "locked" });
+
+    this.lastAttemptMs = Date.now();
+    const run = (async (): Promise<QmdRefreshResult> => {
+      const started = Date.now();
+      const startedIso = new Date(started).toISOString();
+      this.writeState((s) => ({ ...s, lastAttemptAt: startedIso, lastReason: opts.reason ?? "manual" }));
+      let result: QmdRefreshResult;
+      try {
+        const update = await this.runQmdAsync(["update"], UPDATE_TIMEOUT_MS);
+        let pendingAfter: number | null = Number(update.output.match(/\((\d+) unique hashes need vectors\)/)?.[1] ?? 0);
+        let error: string | null = null;
+        if (update.code !== 0) {
+          error = update.timedOut ? "qmd update timed out" : `qmd update failed (exit ${update.code})`;
+        } else {
+          const embed = await this.runQmdAsync(["embed"], this.embedTimeoutMs);
+          if (embed.code === 0) pendingAfter = 0;
+          else error = embed.timedOut ? `qmd embed timed out after ${Math.round(this.embedTimeoutMs / 1000)}s` : `qmd embed failed (exit ${embed.code})`;
+        }
+        const finished = new Date().toISOString();
+        this.writeState((s) => ({
+          ...s,
+          lastAttemptAt: startedIso,
+          lastDurationMs: Date.now() - started,
+          lastError: error,
+          pendingEmbeddings: pendingAfter,
+          ...(error ? {} : { lastSuccessAt: finished, indexedThroughMtimeMs: newest }),
+        }));
+        result = { ran: true, ok: !error, ...(error ? { error } : {}), pendingEmbeddings: pendingAfter };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        this.writeState((s) => ({ ...s, lastError: error, lastDurationMs: Date.now() - started }));
+        result = { ran: true, ok: false, error };
+      } finally {
+        this.releaseLock();
+      }
+      return result;
+    })();
+    this.inFlight = run;
+    run.finally(() => {
+      this.inFlight = null;
+      if (this.rerunRequested && !this.stopped) {
+        this.rerunRequested = false;
+        this.scheduleDeferred(this.refreshIntervalMs);
+      }
+    });
+    return run;
+  }
+
+  private scheduleDeferred(delayMs: number): void {
+    if (this.stopped || !this.autoStarted || this.deferredTimer) return;
+    this.deferredTimer = setTimeout(() => {
+      this.deferredTimer = null;
+      void this.refresh({ reason: "deferred" });
+    }, Math.max(1000, delayMs));
+    this.deferredTimer.unref?.();
+  }
+
+  /**
+   * Keep the index fresh while the MCP server runs: refresh shortly after
+   * startup, after memory files change (debounced) and on a periodic check
+   * (which is a cheap no-op when nothing changed).
+   */
+  startAutoRefresh(opts: { startupDelayMs?: number } = {}): void {
+    if (this.autoStarted || this.stopped) return;
+    this.autoStarted = true;
+    const onChange = (_event: string, filename: string | Buffer | null) => {
+      const name = typeof filename === "string" ? filename : filename?.toString();
+      if (name && !name.endsWith(".md")) return;
+      if (this.debounceTimer) clearTimeout(this.debounceTimer);
+      this.debounceTimer = setTimeout(() => {
+        this.debounceTimer = null;
+        void this.refresh({ reason: "memory-changed" });
+      }, this.debounceMs);
+      this.debounceTimer.unref?.();
+    };
+    for (const spec of this.desiredCollections()) {
+      try {
+        this.watchers.push(
+          fs.watch(spec.path, { persistent: false, recursive: spec.mask !== "MEMORY.md" && spec.name !== "memory" }, onChange)
+        );
+      } catch {
+        // Watcher unavailable (NFS, limits) — the periodic check still covers it.
+      }
+    }
+    this.periodicTimer = setInterval(() => void this.refresh({ reason: "periodic" }), this.refreshIntervalMs);
+    this.periodicTimer.unref?.();
+    const startup = setTimeout(() => void this.refresh({ reason: "startup" }), opts.startupDelayMs ?? 3000);
+    startup.unref?.();
+  }
+
+  stopAutoRefresh(): void {
+    this.stopped = true;
+    for (const w of this.watchers) {
+      try {
+        w.close();
+      } catch {}
+    }
+    this.watchers = [];
+    for (const t of [this.debounceTimer, this.deferredTimer]) if (t) clearTimeout(t);
+    if (this.periodicTimer) clearInterval(this.periodicTimer);
+    this.debounceTimer = this.deferredTimer = this.periodicTimer = null;
+  }
+
 
   /**
    * Search memory using QMD.
@@ -249,27 +687,5 @@ export class QmdManager {
     // Fall back: return the workspace-relative form, even if it
     // climbs out, so callers always get a stable string.
     return inWorkspace || resolved;
-  }
-
-  /**
-   * Trigger an async update (re-index changed files + generate embeddings).
-   */
-  update(): void {
-    try {
-      this.runQmd(["update"], { timeout: 30_000 });
-    } catch {
-      // Non-fatal
-    }
-  }
-
-  /**
-   * Trigger embedding generation (may be slow on first run).
-   */
-  embed(): void {
-    try {
-      this.runQmd(["embed"], { timeout: 300_000 }); // 5 min timeout
-    } catch {
-      // Non-fatal
-    }
   }
 }

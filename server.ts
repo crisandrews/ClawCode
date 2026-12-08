@@ -144,6 +144,9 @@ if (config.memory.backend === "qmd") {
     if (QmdManager.isAvailable(qmdCommand)) {
       qmdManager = new QmdManager(WORKSPACE, config);
       qmdManager.initialize();
+      // qmd only sees new memory after `qmd update` + `qmd embed`; keep the
+      // index fresh in the background (throttled, never blocks tool calls).
+      qmdManager.startAutoRefresh();
     }
   } catch {
     // QMD init failed — fall back to builtin silently

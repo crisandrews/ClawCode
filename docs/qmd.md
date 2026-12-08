@@ -74,7 +74,21 @@ Or edit `agent-config.json`:
 
 Then run `/mcp` — `memory.backend` is a **critical** config key and requires a reload (see [config-reload.md](config-reload.md)).
 
-Confirm with `/agent:doctor` — the QMD check should show ✅.
+Confirm with `/agent:doctor` — the QMD check should show ✅, the `memory` collection pointing at this workspace's `memory/` and the time of the last refresh.
+
+## Keeping the index fresh
+
+qmd only returns what it has indexed: a new daily log is invisible to `qmd search` until `qmd update` re-indexes the collections, and invisible to `vsearch`/`query` until `qmd embed` has vectors for it. While the MCP server runs, ClawCode does both on its own:
+
+- shortly after startup, after memory files change (debounced by `update.debounceMs`, default 10 s), and on a periodic check every `update.interval` (default `5m`) that is a cheap no-op when nothing changed;
+- at most once per `update.interval` — a change inside the window is picked up when it ends — and never two at once (a lock in `.qmd/` also covers two sessions on one workspace);
+- in the background: `qmd update` (2 min limit) then `qmd embed` (`update.embedTimeoutMs`, default 5 min; a timed-out embed resumes on the next refresh), so tool calls are never blocked.
+
+The outcome is kept in `.qmd/refresh-state.json` and shown by `/agent:doctor` (`last refresh 4m ago`, pending embeddings, last error). `/agent:doctor --fix` forces a refresh. No heartbeat step or external script is needed.
+
+### Collection paths
+
+ClawCode registers its collections in the agent's isolated QMD home (`<workspace>/.qmd`): `memory` → `<workspace>/memory` (`**/*.md`), `root-memory` → `<workspace>` (`MEMORY.md`, if present) and `extra-<dir>` for each `memory.extraPaths` entry, using qmd's `collection add <path> --name <name> --mask <glob>`. At every startup it checks where each of these collections points (`qmd collection show`) and re-registers any that points elsewhere — for example at a plugin directory left behind by an older version, which made qmd index nothing the agent writes. Doctor warns while a collection is missing or misplaced. Collections with other names are never touched.
 
 ## Search modes
 
@@ -138,9 +152,9 @@ If you expect QMD but keep seeing builtin, run `/agent:doctor` — it probes the
 | `includeDefaultMemory` | `true` | Index `memory/*.md` + `MEMORY.md` (should always be on) |
 | `sessions.enabled` | `false` | Index Claude Code session transcripts too |
 | `sessions.retentionDays` | — | Drop session entries older than this |
-| `update.interval` | `"5m"` | How often QMD re-scans for changes |
-| `update.debounceMs` | — | Delay before re-indexing a changed file |
-| `update.embedTimeoutMs` | — | Timeout per embedding call |
+| `update.interval` | `"5m"` | Minimum time between refreshes (`qmd update` + `qmd embed`) and the period of the change check. Accepts `30s`, `5m`, `1h` or milliseconds; minimum 10 s |
+| `update.debounceMs` | `10000` | Delay after a memory file changes before refreshing |
+| `update.embedTimeoutMs` | `300000` | Time limit for one `qmd embed` run |
 | `limits.maxResults` | `6` | Cap on results returned |
 | `limits.timeoutMs` | `15000` | Overall search timeout |
 
@@ -184,5 +198,6 @@ You can't literally run both backends for the same query — `memory.backend` is
 | Queries fall back to builtin silently | QMD timeout or error | Check logs, increase `limits.timeoutMs`, try `searchMode: "search"` for speed |
 | First search takes 60s+ | Model download in progress | One-time. Subsequent queries fast. |
 | `agent_status` shows `QMD (vsearch)` but results look keyword-ish | QMD serving fallback internally | Restart with `/mcp`, check memory has been indexed |
+| Recent daily logs never show up in `memory_search` | Index not refreshed, or the `memory` collection points at another directory | `/agent:doctor` shows the collection path and the last refresh; `/agent:doctor --fix` re-points the collection and refreshes now |
 | Changed `memory.backend` but still see `builtin` | Didn't `/mcp` after change | Critical key — requires reload. Run `/mcp` now. |
 | `sessions.enabled: true` exploding memory | Too many transcripts indexed | Set `retentionDays` or disable sessions |

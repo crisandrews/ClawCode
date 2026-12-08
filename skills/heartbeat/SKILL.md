@@ -32,6 +32,8 @@ Run the agent's periodic checks. Triggered every 30 minutes by a local cron, or 
    - Dream review: `dream(action='status')` → note high-recall items not yet promoted
    - Custom checks: whatever the user added to HEARTBEAT.md (emails, health, projects, etc.)
 
+   - Memory index: nothing to do. With the QMD backend the MCP server re-indexes and embeds new memory files by itself (`/agent:doctor` shows when it last did); don't run `qmd` from the heartbeat.
+
 6. **Proactive work** (do without asking):
    - Organize memory files
    - Remove outdated entries from MEMORY.md

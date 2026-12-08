@@ -28,7 +28,7 @@ The skill is the preferred surface for humans. The MCP tool exists so WebChat, H
 | `identity` | Identity | SOUL.md, IDENTITY.md, USER.md present and non-empty | `ok` / `warn` (empty) / `error` (missing) |
 | `memory-dir` | Memory dir | `memory/` exists and is writable; counts md files | `ok` / `warn` / `error` |
 | `sqlite` | SQLite | FTS5 DB opens + stats retrievable. A `better-sqlite3` load failure (wrong Node ABI, missing binary) is reported as `native module failed to load` with reinstall advice — deleting the index never fixes it | `ok` / `error` |
-| `qmd` | QMD | Only checked if `memory.backend: "qmd"` — binary in PATH | `ok` / `error` / `off` (not configured) |
+| `qmd` | QMD | Only checked if `memory.backend: "qmd"` — binary in PATH, plugin collections pointing at this workspace, last automatic refresh (age, pending embeddings, last error) and whether memory changed since | `ok` / `warn` / `error` / `off` (not configured) |
 | `bootstrap` | Bootstrap | `BOOTSTRAP.md` still present despite identity being filled | `ok` / `warn` (stale) / `info` (in progress) |
 | `http` | HTTP bridge | Pings `/health` if `http.enabled: true` | `ok` / `error` (unreachable) / `off` |
 | `messaging` | Messaging | Detects installed channel plugins in `~/.claude/plugins/cache/` | `info` / `off` |
@@ -45,6 +45,7 @@ When `action: "fix"` is invoked, these fixes run without human confirmation beca
 |---|---|---|
 | `memory-dir` | `memory/` does not exist | Creates `memory/` and `memory/.dreams/` |
 | `sqlite` | Always | Runs `MemoryDB.sync()` — indexes new files, skips unchanged |
+| `qmd` | `memory.backend: "qmd"` | Re-points plugin-managed collections at this workspace and forces one `qmd update` + `qmd embed` (waits up to 60 s, then continues in the background) |
 | `bootstrap` | `BOOTSTRAP.md` exists AND IDENTITY.md has real name (not placeholder) | Deletes stale `BOOTSTRAP.md` |
 
 Issues NOT auto-fixed (require human decision):

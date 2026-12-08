@@ -262,8 +262,9 @@ export function checkSqlite(workspace: string): DiagnosticCheck {
 export function checkQmd(workspace: string): DiagnosticCheck {
   let backend: string = "builtin";
   let qmdCommand: string = "qmd";
+  let cfg: ReturnType<typeof loadConfig> | null = null;
   try {
-    const cfg = loadConfig(workspace);
+    cfg = loadConfig(workspace);
     backend = cfg.memory.backend;
     qmdCommand = cfg.memory.qmd?.command ?? "qmd";
   } catch {
@@ -289,11 +290,65 @@ export function checkQmd(workspace: string): DiagnosticCheck {
     };
   }
 
+  // Collections must point at THIS workspace (a collection registered from
+  // the plugin directory indexes nothing the agent writes), and the index
+  // must have caught up with the memory files.
+  const parts = [`binary "${qmdCommand}" available`];
+  const problems: string[] = [];
+  const hints: string[] = [];
+  let checks: ReturnType<QmdManager["checkCollections"]> = [];
+  let newest = 0;
+  try {
+    const mgr = new QmdManager(workspace, cfg!);
+    checks = mgr.checkCollections();
+    newest = mgr.newestMemoryMtimeMs();
+  } catch {}
+  const wrong = checks.filter((c) => c.ok === false);
+  const memory = checks.find((c) => c.name === "memory");
+  if (memory?.ok) parts.push(`collection memory → ${memory.expected}`);
+  if (wrong.length > 0) {
+    problems.push(
+      wrong
+        .map((c) => (c.actual ? `collection "${c.name}" points at ${c.actual} (expected ${c.expected})` : `collection "${c.name}" missing`))
+        .join("; ")
+    );
+    hints.push("run /agent:doctor --fix to re-register the collections (or /mcp — startup repairs them)");
+  }
+
+  const state = QmdManager.readState(workspace);
+  const now = Date.now();
+  const successMs = Date.parse(state.lastSuccessAt ?? "");
+  const attemptMs = Date.parse(state.lastAttemptAt ?? "");
+  if (!Number.isNaN(successMs)) parts.push(`last refresh ${formatAge(now - successMs)} ago`);
+  else parts.push("never refreshed by ClawCode");
+  if (typeof state.pendingEmbeddings === "number" && state.pendingEmbeddings > 0) {
+    parts.push(`${state.pendingEmbeddings} awaiting embeddings`);
+  }
+  if (state.lastError && (Number.isNaN(successMs) || attemptMs >= successMs)) {
+    problems.push(`last refresh failed: ${state.lastError}`);
+    hints.push("check `qmd update` / `qmd embed` by hand, or raise memory.qmd.update.embedTimeoutMs");
+  }
+  const STALE_MS = 6 * 60 * 60 * 1000;
+  const behind = newest > 0 && newest > (state.indexedThroughMtimeMs ?? 0);
+  if (behind && (Number.isNaN(successMs) || now - successMs > STALE_MS)) {
+    problems.push(`memory changed ${formatAge(now - newest)} ago but the index is ${Number.isNaN(successMs) ? "not refreshed yet" : `${formatAge(now - successMs)} old`}`);
+    hints.push("the MCP server refreshes QMD automatically while it runs; /agent:doctor --fix forces a refresh now");
+  }
+
+  if (problems.length > 0) {
+    return {
+      id: "qmd",
+      label: "QMD",
+      status: "warn",
+      message: `${parts.join(" · ")} — ${problems.join(" · ")}`,
+      hint: [...new Set(hints)].join("; "),
+    };
+  }
   return {
     id: "qmd",
     label: "QMD",
     status: "ok",
-    message: `binary "${qmdCommand}" available`,
+    message: parts.join(" · "),
   };
 }
 
@@ -1890,6 +1945,44 @@ function fixSqliteSync(workspace: string): FixResult {
   }
 }
 
+/**
+ * QMD backend only: re-point plugin-managed collections at this workspace
+ * and force one refresh (`qmd update` + `qmd embed`). Waits up to
+ * `waitMs`; a longer embed keeps running in the background.
+ */
+async function fixQmd(workspace: string, waitMs = 60_000): Promise<FixResult> {
+  let cfg: ReturnType<typeof loadConfig>;
+  try {
+    cfg = loadConfig(workspace);
+  } catch {
+    return { id: "qmd", applied: false, message: "config unreadable" };
+  }
+  if (cfg.memory.backend !== "qmd") return { id: "qmd", applied: false, message: "backend is not qmd" };
+  if (!QmdManager.isAvailable(cfg.memory.qmd?.command ?? "qmd")) {
+    return { id: "qmd", applied: false, message: "qmd binary not available" };
+  }
+  try {
+    const mgr = new QmdManager(workspace, cfg);
+    const checks = mgr.ensureCollections();
+    const bad = checks.filter((c) => c.ok === false).map((c) => c.name);
+    const refresh = mgr.refresh({ force: true, reason: "doctor-fix" });
+    const outcome = await Promise.race([
+      refresh,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), waitMs).unref?.()),
+    ]);
+    const collections = bad.length > 0 ? `collections still wrong: ${bad.join(", ")}` : "collections point at this workspace";
+    if (outcome === null) return { id: "qmd", applied: true, message: `${collections}; refresh still running in the background` };
+    if (!outcome.ran) return { id: "qmd", applied: bad.length === 0, message: `${collections}; refresh skipped (${outcome.skipped})` };
+    return {
+      id: "qmd",
+      applied: outcome.ok === true,
+      message: `${collections}; ${outcome.ok ? "re-indexed and embedded" : `refresh failed: ${outcome.error}`}`,
+    };
+  } catch (err) {
+    return { id: "qmd", applied: false, message: `failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
 /** Delete BOOTSTRAP.md if identity looks filled in (bootstrap already complete). */
 function fixStaleBootstrap(workspace: string): FixResult {
   const bootstrapPath = path.join(workspace, "BOOTSTRAP.md");
@@ -1932,6 +2025,7 @@ export async function runDoctorFix(
   const fixes: FixResult[] = [];
   fixes.push(fixMemoryDir(workspace));
   fixes.push(fixSqliteSync(workspace));
+  fixes.push(await fixQmd(workspace));
   fixes.push(fixStaleBootstrap(workspace));
 
   const postCheck = await runDoctor(workspace);
