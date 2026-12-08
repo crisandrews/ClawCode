@@ -394,6 +394,11 @@ test("the MCP server registers collections and refreshes QMD on its own", { time
   const seen = f.commands();
   assert.ok(seen.includes(`collection add ${path.join(f.ws, "memory")} --name memory --mask **/*.md`), seen.join("\n"));
   assert.ok(seen.indexOf("update") >= 0 && seen.indexOf("embed") > seen.indexOf("update"), seen.join("\n"));
+  // The fake qmd logs `embed` when it starts; the server records the refresh
+  // only once that run ends. Asking the doctor before then is a race that slow
+  // CI runners lose ("never refreshed by ClawCode").
+  while (Date.now() < end && !QmdManager.readState(f.ws).lastSuccessAt) await delay(100);
+  assert.ok(QmdManager.readState(f.ws).lastSuccessAt, JSON.stringify(QmdManager.readState(f.ws)));
 
   const result = await client.callTool({ name: "agent_doctor", arguments: { action: "check" } });
   const text = (result.content as Array<{ type: string; text?: string }>).map((p) => p.text ?? "").join("\n");
