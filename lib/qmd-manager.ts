@@ -677,8 +677,19 @@ export class QmdManager {
   }
 
 
+  /** The qmd search command in use (`search`, `vsearch` or `query`). */
+  get mode(): string {
+    return this.searchMode;
+  }
+
   /**
    * Search memory using QMD.
+   *
+   * qmd 2.x is called as `qmd <mode> --json -n <limit> -- <query>`. `-n` is
+   * its result cap (there is no `--limit`: that flag was ignored and its
+   * value became the first word of the query, e.g. "6 what did we decide",
+   * which makes BM25 `search` return nothing), and `--` keeps a query that
+   * starts with "-" from being read as an option.
    */
   search(query: string, maxResults?: number): SearchResult[] {
     if (!this.initialized) {
@@ -689,7 +700,7 @@ export class QmdManager {
 
     try {
       const output = this.runQmd(
-        [this.searchMode, "--json", "--limit", String(limit), query],
+        [this.searchMode, "--json", "-n", String(limit), "--", query],
         { timeout: this.timeoutMs }
       );
 
@@ -699,22 +710,29 @@ export class QmdManager {
       const raw = JSON.parse(output);
       if (!Array.isArray(raw)) return [];
 
+      const specs = this.desiredCollections();
+      const renamed = new Map<string, Map<string, string[]>>();
       return raw.map((item: any) => {
-        let snippet = String(item.content ?? item.text ?? "");
-        if (snippet.length > MAX_SNIPPET_CHARS) {
-          snippet = snippet.slice(0, MAX_SNIPPET_CHARS - 3) + "...";
-        }
-
+        const location = parseQmdHit(item);
+        const absPath = this.hitFile(item, specs, renamed);
         // Codex P1 5b: when QMD returns an absolute path under one of
         // our configured extraPaths, normalize it to `extra:<root>/<rel>`
         // so deriveProvenance can attribute it to the right channel.
         // Falling through to `path.relative(pluginRoot, ...)` produces
         // a `../...` path that always derives as legacy and dropped
         // channel attribution for QMD-routed hits.
-        const filePath = this.toLogicalPath(item.path, item.file);
-        const startLine = item.start_line ?? item.startLine ?? 1;
-        const endLine = item.end_line ?? item.endLine ?? startLine;
-        const score = item.score ?? item.similarity ?? 0.5;
+        const filePath = absPath ? this.toLogicalPath(absPath) : qmdHitLabel(item);
+        let snippet = location.snippet;
+        if (!snippet.trim() && absPath && !filePath.startsWith("..") && !path.isAbsolute(filePath)) {
+          // A hit without text (an output shape we do not know) still gets the
+          // lines it points at — only from the workspace or a configured extraPath.
+          snippet = readLines(absPath, location.startLine, location.endLine);
+        }
+        if (snippet.length > MAX_SNIPPET_CHARS) {
+          snippet = snippet.slice(0, MAX_SNIPPET_CHARS - 3) + "...";
+        }
+        const { startLine, endLine } = location;
+        const score = typeof item.score === "number" ? item.score : typeof item.similarity === "number" ? item.similarity : 0.5;
 
         // Phase 2 — passive provenance metadata. QMD doesn't know
         // about the chunks table, so we derive from the resolved
@@ -741,22 +759,101 @@ export class QmdManager {
   }
 
   /**
+   * Absolute path of the file a hit points at, or null when it cannot be
+   * resolved. Older qmd printed an absolute `path`; qmd 2.x prints
+   * `file: "qmd://<collection>/<path inside the collection>"`, where the
+   * collection is one this manager registered (memory, root-memory,
+   * extra-<dir>). qmd also rewrites file names (runs of spaces and
+   * punctuation become "-"), so a name that does not exist as printed is
+   * looked up among the collection's files; an ambiguous match is left
+   * unresolved rather than guessed.
+   */
+  private hitFile(
+    item: any,
+    specs: QmdCollectionSpec[],
+    renamed: Map<string, Map<string, string[]>>
+  ): string | null {
+    const direct = typeof item?.path === "string" && item.path ? item.path : null;
+    const file = typeof item?.file === "string" && item.file ? item.file : null;
+    const raw = direct ?? file;
+    if (!raw) return null;
+    const uri = raw.match(/^qmd:\/\/([^/]+)\/(.+)$/);
+    if (!uri) {
+      if (path.isAbsolute(raw)) return raw;
+      // `--full-path` prints "./<path>" relative to qmd's working directory (ours).
+      return raw.startsWith("./") || raw.startsWith("../") ? path.resolve(raw) : null;
+    }
+    const name = uri[1];
+    const rel = uri[2];
+    const spec = specs.find((s) => s.name === name) ?? specs.find((s) => s.name.toLowerCase() === name.toLowerCase());
+    if (!spec) return null;
+    const base = path.resolve(spec.path);
+    const inside = (p: string) => p === base || p.startsWith(base + path.sep);
+    const candidates = [rel];
+    try {
+      const decoded = decodeURIComponent(rel);
+      if (decoded !== rel) candidates.push(decoded);
+    } catch {}
+    for (const candidate of candidates) {
+      const p = path.resolve(base, candidate);
+      if (inside(p) && fs.existsSync(p)) return p;
+    }
+    let index = renamed.get(spec.name);
+    if (!index) {
+      index = this.renamedIndex(spec);
+      renamed.set(spec.name, index);
+    }
+    const matches = index.get(qmdNameKey(rel)) ?? [];
+    return matches.length === 1 ? path.join(base, matches[0]) : null;
+  }
+
+  /** Collection files keyed the way qmd rewrites names (bounded scan). */
+  private renamedIndex(spec: QmdCollectionSpec): Map<string, string[]> {
+    const index = new Map<string, string[]>();
+    const add = (rel: string) => {
+      const key = qmdNameKey(rel);
+      index.set(key, [...(index.get(key) ?? []), rel]);
+    };
+    if (!spec.mask.includes("*")) {
+      if (fs.existsSync(path.join(spec.path, spec.mask))) add(spec.mask);
+      return index;
+    }
+    let seen = 0;
+    const visit = (dir: string, prefix: string, depth: number) => {
+      if (seen > MAX_SCANNED_FILES || depth > 8) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith(".")) continue;
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) visit(path.join(dir, entry.name), rel, depth + 1);
+        else if (entry.isFile() && entry.name.endsWith(".md")) {
+          seen++;
+          add(rel);
+        }
+      }
+    };
+    visit(spec.path, "", 0);
+    return index;
+  }
+
+  /**
    * Map an absolute filesystem path returned by QMD back to the
    * logical path used everywhere else (the same shape `MemoryDB`
    * stores in `chunks.path`):
    *   - Under `pluginRoot` → workspace-relative (e.g. `memory/x.md`)
    *   - Under one of `extraPaths` → `extra:<basename>/<relative>`
-   *   - Anything else → fall back to plugin-relative or "unknown"
+   *   - Anything else → fall back to plugin-relative
    *
    * Codex P1 5b: previously this used `path.relative(pluginRoot, …)`
    * unconditionally, producing `../…` for paths that lived outside
    * the workspace and stripping channel attribution from QMD hits.
    */
-  private toLogicalPath(
-    absPath: string | undefined,
-    file: string | undefined
-  ): string {
-    if (!absPath) return file ?? "unknown";
+  private toLogicalPath(absPath: string): string {
     const resolved = path.resolve(absPath);
     // Workspace-relative — keep the existing behavior.
     const inWorkspace = path.relative(this.pluginRoot, resolved);
@@ -783,5 +880,70 @@ export class QmdManager {
     // Fall back: return the workspace-relative form, even if it
     // climbs out, so callers always get a stable string.
     return inWorkspace || resolved;
+  }
+}
+
+/** qmd 2.x snippet header: `@@ -<first line>,<line count> @@ (<n> before, <m> after)`. */
+const QMD_SNIPPET_HEADER = /^@@ -(\d+)(?:,(\d+))? @@[^\n]*(?:\r?\n|$)/;
+
+function positiveInt(value: unknown): number | undefined {
+  const n = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  return typeof n === "number" && Number.isInteger(n) && n >= 1 ? n : undefined;
+}
+
+/**
+ * Text and line range of one qmd hit. qmd 2.x (`--json`) returns
+ * `{file, line, snippet}`, the snippet starting with a diff-style header that
+ * gives the first line and how many lines the excerpt covers; older builds
+ * returned `{path, content|text, start_line, end_line}`. Both are read — the
+ * plugin only knew the old field names, so every 2.x hit came back with an
+ * empty snippet and `#L1-L1`.
+ */
+export function parseQmdHit(item: any): { startLine: number; endLine: number; snippet: string } {
+  let snippet = String(item?.snippet ?? item?.content ?? item?.text ?? "");
+  const header = snippet.match(QMD_SNIPPET_HEADER);
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  if (header) {
+    snippet = snippet.slice(header[0].length);
+    startLine = Math.max(1, Number(header[1]));
+    const count = header[2] === undefined ? 1 : Math.max(1, Number(header[2]));
+    endLine = startLine + count - 1;
+  } else {
+    startLine = positiveInt(item?.start_line) ?? positiveInt(item?.startLine) ?? positiveInt(item?.line) ?? 1;
+    endLine = positiveInt(item?.end_line) ?? positiveInt(item?.endLine) ?? startLine;
+    if (endLine < startLine) endLine = startLine;
+  }
+  return { startLine, endLine, snippet: snippet.replace(/\s+$/, "") };
+}
+
+/** How qmd rewrites a path: per segment, runs of anything but letters/digits become "-" (case and accents kept). */
+export function qmdNameKey(rel: string): string {
+  return rel
+    .split("/")
+    .map((segment) =>
+      segment
+        .normalize("NFC")
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, "-")
+        .replace(/^-+|-+$/g, "")
+    )
+    .join("/");
+}
+
+/** What to show for a hit whose file could not be resolved (kept as qmd printed it). */
+function qmdHitLabel(item: any): string {
+  if (typeof item?.path === "string" && item.path) return item.path;
+  if (typeof item?.file === "string" && item.file) return item.file;
+  return "unknown";
+}
+
+/** Lines [from, to] of a file, at most MAX_SNIPPET_CHARS; "" on any error. */
+function readLines(file: string, from: number, to: number): string {
+  try {
+    const lines = fs.readFileSync(file, "utf-8").split(/\r?\n/);
+    return lines.slice(Math.max(0, from - 1), Math.max(from, to)).join("\n").slice(0, MAX_SNIPPET_CHARS).replace(/\s+$/, "");
+  } catch {
+    return "";
   }
 }

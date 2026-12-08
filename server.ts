@@ -1364,7 +1364,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     trackRecall(query, results);
 
     const stats = memoryDB.stats();
-    const backendLabel = qmdManager ? "QMD (vsearch)" : "FTS5+BM25";
+    const backendLabel = qmdManager ? `QMD (${qmdManager.mode})` : "FTS5+BM25";
 
     const scopeLine = formatScopeNotice(scopeStats);
 

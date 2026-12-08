@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { QmdManager, parseDurationMs } from "../lib/qmd-manager.ts";
+import { QmdManager, parseDurationMs, parseQmdHit, qmdNameKey } from "../lib/qmd-manager.ts";
 import { checkQmd, runDoctorFix } from "../lib/doctor.ts";
 import { loadConfig } from "../lib/config.ts";
 
@@ -62,7 +62,8 @@ case "\${1:-}" in
     fi
     sleep "\${FAKE_QMD_SLEEP:-0}"
     exit "\${FAKE_QMD_EMBED_EXIT:-0}" ;;
-  search|vsearch|query) echo "[]" ;;
+  search|vsearch|query)
+    if [ -n "\${FAKE_QMD_SEARCH_JSON:-}" ]; then cat "$FAKE_QMD_SEARCH_JSON"; else echo "[]"; fi ;;
   *) echo "unknown command" >&2; exit 1 ;;
 esac
 `;
@@ -85,6 +86,7 @@ function fixture(t: TestContext, config: Record<string, unknown> = {}) {
   delete process.env.FAKE_QMD_SLEEP;
   delete process.env.FAKE_QMD_SHOW_HANG;
   delete process.env.FAKE_QMD_EMBED_GRANDCHILD;
+  delete process.env.FAKE_QMD_SEARCH_JSON;
   const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : []).map((l) => {
     const [args, cfg, cache] = l.split("\t");
     return { args, cfg, cache };
@@ -403,4 +405,121 @@ test("the MCP server registers collections and refreshes QMD on its own", { time
   const result = await client.callTool({ name: "agent_doctor", arguments: { action: "check" } });
   const text = (result.content as Array<{ type: string; text?: string }>).map((p) => p.text ?? "").join("\n");
   assert.match(text, /QMD\s+binary ".*" available · collection memory → .* · last refresh \d+s ago/);
+});
+
+// --- memory_search through QMD: text, line range and workspace paths ---------
+// Hits below have the exact shape qmd 2.5.3 prints with `--json`
+// (docid/score/file/line/title/snippet, snippet headed by "@@ -<start>,<count> @@").
+
+function searchFixture(t: TestContext, hits: unknown[]) {
+  const f = fixture(t);
+  const logs = path.join(f.root, "whatsapp-logs");
+  fs.mkdirSync(logs, { recursive: true });
+  fs.writeFileSync(path.join(logs, "chat one.md"), "# Chat\n\nmade-up message from the fixture chat\n");
+  const cfgFile = path.join(f.ws, "agent-config.json");
+  const cfg = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+  cfg.memory.extraPaths = [logs];
+  fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2));
+  fs.writeFileSync(path.join(f.ws, "memory", "2026-01-05.md"), "# Log\n\n- made-up entry about the fixture garden\n- second made-up line\n");
+  fs.writeFileSync(path.join(f.ws, "memory", "notas de voz ñandú.md"), "# Notas\nmade-up voice note\nthird line\n");
+  const out = path.join(f.root, "hits.json");
+  fs.writeFileSync(out, JSON.stringify(hits, null, 2));
+  process.env.FAKE_QMD_SEARCH_JSON = out;
+  return f;
+}
+
+test("qmd 2.x hits keep their text, line range and workspace path", (t) => {
+  const f = searchFixture(t, [
+    { docid: "#71c8f0", score: 0.62, file: "qmd://memory/2026-01-05.md", line: 3, title: "Log", snippet: "@@ -3,2 @@ (2 before, 1 after)\n- made-up entry about the fixture garden\n- second made-up line\n" },
+    { docid: "#fca836", score: 0.6, file: "qmd://memory/notas-de-voz-ñandú.md", line: 2, title: "Notas", snippet: "@@ -1,3 @@ (0 before, 1 after)\n# Notas\nmade-up voice note\nthird line" },
+    { docid: "#015a56", score: 0.58, file: "qmd://root-memory/MEMORY.md", line: 3, title: "Long-term", snippet: "@@ -3 @@ (2 before, 0 after)\n- made-up fact" },
+    { docid: "#e3dc4d", score: 0.57, file: "qmd://extra-whatsapp-logs/chat-one.md", line: 3, title: "Chat", snippet: "@@ -2,2 @@ (1 before, 0 after)\n\nmade-up message from the fixture chat\n" },
+    { docid: "#5e4345", score: 0.4, file: "qmd://memory/deleted-since-indexing.md", line: 7, title: "x", snippet: "@@ -7,1 @@ (6 before, 0 after)\nstale made-up text" },
+  ]);
+  const results = f.manager().search("made-up question", 6);
+  const searchCall = f.commands().find((c) => c.startsWith("vsearch"));
+  // `-n` is qmd's result cap; the old `--limit 6` was ignored and "6" became part of the query.
+  assert.equal(searchCall, "vsearch --json -n 6 -- made-up question");
+
+  assert.deepEqual(results.map((r) => r.citation), [
+    "memory/2026-01-05.md#L3-L4",
+    "memory/notas de voz ñandú.md#L1-L3",
+    "MEMORY.md#L3-L3",
+    "extra:whatsapp-logs/chat one.md#L2-L3",
+    "qmd://memory/deleted-since-indexing.md#L7-L7",
+  ]);
+  assert.equal(results[0].snippet, "- made-up entry about the fixture garden\n- second made-up line");
+  assert.equal(results[1].snippet, "# Notas\nmade-up voice note\nthird line");
+  assert.equal(results[2].snippet, "- made-up fact");
+  assert.equal(results[4].snippet, "stale made-up text");
+  for (const r of results) assert.doesNotMatch(r.snippet, /^@@/, r.citation);
+  assert.deepEqual(results.map((r) => r.provenance?.class.kind), ["local", "local", "local", "channel", "legacy_unprovenanced"]);
+  assert.equal(results[3].provenance?.sourceChannel, "whatsapp");
+  assert.deepEqual(results.map((r) => r.score), [0.62, 0.6, 0.58, 0.57, 0.4]);
+});
+
+test("older qmd output, hits without text, and unknown collections", (t) => {
+  const f = searchFixture(t, []);
+  const file = path.join(f.ws, "memory", "2026-01-05.md");
+  fs.writeFileSync(process.env.FAKE_QMD_SEARCH_JSON!, JSON.stringify([
+    { path: file, content: "- made-up entry about the fixture garden", start_line: 3, end_line: 3, score: 0.9 },
+    { file: "qmd://memory/2026-01-05.md", line: 4 },
+    { file: "qmd://someone-elses/notes.md", line: 2, snippet: "@@ -2,1 @@\nnot ours" },
+    { file: "qmd://memory/../../../etc/hosts", line: 1 },
+  ]));
+  const results = f.manager().search("made-up question");
+  assert.deepEqual(results.map((r) => r.citation), [
+    "memory/2026-01-05.md#L3-L3",
+    "memory/2026-01-05.md#L4-L4",
+    "qmd://someone-elses/notes.md#L2-L2",
+    "qmd://memory/../../../etc/hosts#L1-L1",
+  ]);
+  assert.equal(results[0].snippet, "- made-up entry about the fixture garden");
+  assert.equal(results[1].snippet, "- second made-up line", "a hit without text gets the line it points at");
+  assert.equal(results[2].snippet, "not ours");
+  assert.equal(results[3].snippet, "", "nothing is read outside the collections");
+});
+
+test("snippet headers and qmd's file-name rewriting are parsed like qmd 2.5.3 prints them", () => {
+  assert.deepEqual(parseQmdHit({ snippet: "@@ -114,4 @@ (113 before, 96 after)\r\nline a\nline b\n" }), { startLine: 114, endLine: 117, snippet: "line a\nline b" });
+  assert.deepEqual(parseQmdHit({ snippet: "@@ -9 @@\nonly" }), { startLine: 9, endLine: 9, snippet: "only" });
+  assert.deepEqual(parseQmdHit({ snippet: "no header", line: 12 }), { startLine: 12, endLine: 12, snippet: "no header" });
+  assert.deepEqual(parseQmdHit({ text: "old", startLine: "5", endLine: 2 }), { startLine: 5, endLine: 5, snippet: "old" });
+  assert.deepEqual(parseQmdHit({}), { startLine: 1, endLine: 1, snippet: "" });
+  // Real file names next to the names qmd 2.5.3 printed for them.
+  for (const [real, shown] of [
+    ["notas de voz ñandú.md", "notas-de-voz-ñandú.md"],
+    ["Chat (Juan Pérez) & co.md", "Chat-Juan-Pérez-co.md"],
+    ["Ünïcode Día #3, v2.md", "Ünïcode-Día-3-v2.md"],
+    ["it's_here!.md", "it-s-here.md"],
+    ["a__b  c--d.md", "a-b-c-d.md"],
+    ["sub/Prueba.md", "sub/Prueba.md"],
+  ]) {
+    assert.equal(qmdNameKey(real), qmdNameKey(shown), `${real} ↔ ${shown}`);
+  }
+  assert.notEqual(qmdNameKey("2026-01-05.md"), qmdNameKey("2026-01-06.md"));
+});
+
+test("memory_search over MCP returns QMD text and line citations", { timeout: 30_000 }, async (t) => {
+  const f = searchFixture(t, [
+    { docid: "#71c8f0", score: 0.62, file: "qmd://memory/2026-01-05.md", line: 3, title: "Log", snippet: "@@ -3,2 @@ (2 before, 1 after)\n- made-up entry about the fixture garden\n- second made-up line\n" },
+  ]);
+  const home = path.join(f.root, "home");
+  fs.mkdirSync(home);
+  for (const name of ["SOUL.md", "IDENTITY.md", "USER.md"]) fs.writeFileSync(path.join(f.ws, name), `# ${name}\nFixture.\n`);
+  const env: Record<string, string> = {
+    HOME: home, CLAUDE_PROJECT_DIR: f.ws, CLAUDE_PLUGIN_ROOT: repository, OLDPWD: f.ws,
+    PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, TMPDIR: path.join(f.root, "tmp"),
+    FAKE_QMD_LOG: f.log, FAKE_QMD_SEARCH_JSON: process.env.FAKE_QMD_SEARCH_JSON!, TERM: "dumb",
+  };
+  fs.mkdirSync(env.TMPDIR);
+  const transport = new StdioClientTransport({ command: process.execPath, args: ["--import", import.meta.resolve("tsx"), path.join(repository, "server.ts")], cwd: f.ws, env, stderr: "pipe" });
+  const client = new Client({ name: "qmd-search-fixture", version: "1.0.0" }, { capabilities: {} });
+  t.after(async () => { await client.close().catch(() => {}); await transport.close().catch(() => {}); });
+  await client.connect(transport, { timeout: 15_000 });
+  const result = await client.callTool({ name: "memory_search", arguments: { query: "fixture garden", maxResults: 3 } });
+  const text = (result.content as Array<{ type: string; text?: string }>).map((p) => p.text ?? "").join("\n");
+  assert.match(text, /^Found 1 results for: "fixture garden" \(QMD \(vsearch\) \|/);
+  assert.match(text, /\[1\] memory\/2026-01-05\.md#L3-L4 \(score: 0\.620\)\n- made-up entry about the fixture garden\n- second made-up line/);
+  assert.ok(f.commands().includes("vsearch --json -n 3 -- fixture garden"), f.commands().join("\n"));
 });
