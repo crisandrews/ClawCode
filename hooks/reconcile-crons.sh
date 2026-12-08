@@ -146,7 +146,7 @@ if [[ "$SESSION_SOURCE" != "clear" && "$SESSION_SOURCE" != "compact" ]]; then
 === CLAWCODE MISSED REMINDERS ===
 These one-shot reminders never fired — Claude Code was not running (or was busy) at their time — and were taken off the schedule; nothing will send them later:
 $(printf '%s\n' "$MISSED_LINES" | sed 's/^/  /')
-Tell the user about each one now, in their language, on the channel the reminder was meant for when its prompt names one (for example: "Recordatorio perdido: <what>, debía salir el <due>"). If a reminder asked you to do something (send a message, run a task), do NOT do it on your own: say it did not run and offer to do it now. Outside the user's active hours (heartbeat.activeHours in agent-config.json) leave them for the heartbeat, which reports them inside the window. After telling the user, acknowledge each one so it is not reported again:
+Tell the user about each one now, in their language, on the channel the reminder was meant for when its prompt names one (for example: "Recordatorio perdido: <what>, debía salir el <due>"; the full prompt is printed by: bash "$WRITEBACK" missed --show <key>). If a reminder asked you to do something (send a message, run a task), do NOT do it on your own: say it did not run and offer to do it now. Outside the user's active hours (heartbeat.activeHours in agent-config.json) leave them for the heartbeat, which reports them inside the window. After telling the user, acknowledge each one so it is not reported again:
   bash "$WRITEBACK" missed --ack <key>
 
 MISSED
@@ -261,7 +261,7 @@ The cron registry at memory/crons.json is the source of truth; this envelope car
 IMPORTANT: these steps are a SINGLE unit of work. If you reply to an interleaved message mid-reconcile, you MUST resume at the next pending STEP in the same turn — never end the turn while the last audit reports orphaned>0 and STEP 5's retry has not run. Until then you are NOT done.
 
 STEP 1: Call ToolSearch with query "select:CronList,CronCreate,CronDelete".
-STEP 2: Call CronList. ClawCode's PostToolUse hook audits the result by itself and adds a "[clawcode] CronList auto-audit" block next to the output — do NOT pipe the listing anywhere. The audit matches jobs to entries by task id, refreshes lastSeenAlive, relinks entries that survived under a new id, persists the result, and prints "orphan key=…" / "blocked key=…" lines plus "audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M".
+STEP 2: Call CronList. ClawCode's PostToolUse hook audits the result by itself and adds a "[clawcode] CronList auto-audit" block next to the output — do NOT pipe the listing to audit yourself. The audit matches jobs to entries by task id, refreshes lastSeenAlive, relinks entries that survived under a new id, persists the result, and prints "orphan key=…" / "blocked key=…" lines plus "audit: alive=K/N orphaned=X relinked=L blocked=B unknown=M".
 STEP 3: Read that block. Only if it is missing (hooks not running), pipe the FULL CronList output (verbatim) to: bash $WRITEBACK audit — it prints the same lines.
         "blocked key=" lines mark entries with AMBIGUOUS live duplicates — NEVER recreate those (it would add a third copy); report them in STEP 7.
         If the block says "auto-audit FAILED" (or audit exits 4: unparseable CronList / blank input), STOP — create nothing, skip to STEP 7 and report the drift to the user instead of a summary.

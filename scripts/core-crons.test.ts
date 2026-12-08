@@ -571,8 +571,10 @@ test("one-shots due before fire tracking began are retired silently, as before",
 test("missed --ack-all acknowledges what the listing shows, and old misses age out", (t) => {
   const w = tracked(t);
   w.oneShot("m1", "Made-up reminder one", w.now - 3600, "b0000001");
-  w.oneShot("m2", "Made-up \"quoted\" reminder two, long enough to be cut in the listing because it keeps going and going past the limit", w.now - 1800, "b0000002");
-  assert.match(w.wb(["prune-expired"]).out, /missed=2/);
+  const m2 = "Made-up \"quoted\" reminder two, long enough to be cut in the listing because it keeps going and going past the limit of one hundred and sixty characters, on purpose";
+  w.oneShot("m2", m2, w.now - 1800, "b0000002");
+  w.oneShot("m3", "Made-up reminder three, due a minute ago", w.now - 60, "b0000003");
+  assert.match(w.wb(["prune-expired"]).out, /missed=3/);
   const listing = w.wb(["missed"]).out;
   assert.match(listing, /^missed key=m1 due="[^"]+" late=1h00m prompt="Made-up reminder one"$/m);
   assert.match(listing, /^missed key=m2 due="[^"]+" late=30m prompt="Made-up \u201dquoted\u201d reminder two[^"]*\u2026"$/m);
@@ -581,9 +583,16 @@ test("missed --ack-all acknowledges what the listing shows, and old misses age o
   reg.entries.find((e) => e.key === "m1")!.missedAt = new Date(Date.now() - 8 * 24 * 3600_000).toISOString();
   fs.writeFileSync(file, JSON.stringify(reg, null, 2));
   assert.doesNotMatch(w.wb(["missed"]).out, /key=m1/, "missed more than 7 days ago");
+  assert.equal(w.wb(["missed", "--show", "m2"]).out, `${m2}\n`, "--show prints the whole prompt");
+  assert.equal(w.wb(["missed", "--show", "harness-nope"]).code, 1);
+  // --ack-all takes what the listing shows (m3 is inside the 15-minute grace)…
   const all = w.wb(["missed", "--ack-all"]);
   assert.equal(all.out.trim(), "acked key=m2");
   assert.match(w.wb(["missed"]).out, /^missed: pending=0$/m);
+  // …while an explicit --ack works for any untold one, as listed by `missed --grace 0`.
+  assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed key=m3 /m);
+  assert.equal(w.wb(["missed", "--ack", "m3"]).out.trim(), "acked key=m3");
+  assert.match(w.wb(["missed", "--grace", "0"]).out, /^missed: pending=0$/m);
   assert.equal(w.wb(["missed", "--grace", "soon"]).code, 2);
 });
 

@@ -225,21 +225,23 @@ def _fired_pick($p; $now):
      // ([$c[] | select(.tombstone != null and .tombstoneReason == "missed" and _due($now))] | sort_by(.targetEpoch) | last))
   | if . == null then null else .key end;
 # Missed one-shots the user has not been told about: retired as missed, not
-# fired late since, not acknowledged, due at least $grace seconds ago (a
-# prompt that came due while Claude was busy fires once it is idle, so a very
-# recent miss may still turn into a late fire), and missed within 7 days.
-def _missed_pending($now; $grace):
+# fired late since, not acknowledged, and missed within the last 7 days.
+def _missed_untold($now):
   (.missedAt // null) != null and ((.firedAt // null) == null)
   and ((.missedNotifiedAt // null) == null)
-  and ((.targetEpoch // 0) <= ($now - $grace))
   and (($now - ((.missedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601?) // $now)) < 604800);
+# …that are also due at least $grace seconds ago: a prompt that came due while
+# Claude was busy fires once it is idle, so a very recent miss may still turn
+# into a late fire.
+def _missed_pending($now; $grace):
+  _missed_untold($now) and ((.targetEpoch // 0) <= ($now - $grace));
 def _late($secs):
   ($secs | if . < 0 then 0 else . end | floor) as $s
   | if $s < 3600 then "\(($s / 60) | floor)m"
     elif $s < 86400 then "\(($s / 3600) | floor)h\((($s % 3600) / 60) | floor | tostring | if length < 2 then "0" + . else . end)m"
     else "\(($s / 86400) | floor)d\((($s % 86400) / 3600) | floor)h" end;
 # One-line prompt excerpt for missed/report lines (double quotes become ” so the line stays parseable).
-def _excerpt: (.prompt // "") | _ws | gsub("\""; "\u201d") | if length > 100 then .[:99] + "\u2026" else . end;
+def _excerpt: (.prompt // "") | _ws | gsub("\""; "\u201d") | if length > 160 then .[:159] + "\u2026" else . end;
 '
 
 # Parse stdin (CronList output) into {rows, notes, bad, empty} JSON.
@@ -1204,17 +1206,22 @@ cmd_missed() {
   #   missed [--grace <sec>]   list them: "missed key=… due=\"YYYY-MM-DD HH:MM\"
   #                            late=<…> prompt=\"<excerpt>\"" lines, then
   #                            "missed: pending=N". Read-only.
-  #   missed --ack <key> …     record that the user was told (repeatable).
-  #   missed --ack-all         acknowledge everything the listing shows.
+  #   missed --show <key>      print that reminder's full prompt (the listing
+  #                            shows the first 160 characters). Read-only.
+  #   missed --ack <key> …     record that the user was told (repeatable; any
+  #                            untold missed reminder, whatever its age).
+  #   missed --ack-all         acknowledge everything the listing shows (with
+  #                            the same --grace).
   # --grace (default 900 s) hides reminders due less than that long ago: a
   # prompt that comes due while Claude is busy fires once it is idle, and
   # that late fire takes it off this list. The SessionStart hook passes
   # --grace 0 at startup/resume, when no earlier prompt can still be queued.
   # Reminders missed more than 7 days ago are no longer listed.
-  local grace=900 ack_all=0 ack_keys=""
+  local grace=900 ack_all=0 ack_keys="" show_key=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --grace) grace="${2:-}"; shift 2;;
+      --show) show_key="${2:-}"; shift 2;;
       --ack) ack_keys="$ack_keys${2:-}"$'\n'; shift 2;;
       --ack-all) ack_all=1; shift;;
       *) echo "missed: unknown flag $1" >&2; exit 2;;
@@ -1227,6 +1234,14 @@ cmd_missed() {
   fi
   local now_epoch
   now_epoch=$(date +%s)
+
+  if [[ -n "$show_key" ]]; then
+    local shown
+    shown=$(jq -r --arg k "$show_key" '[.entries[] | select(.key == $k and (.missedAt // null) != null)] | first | .prompt // empty' "$REGISTRY" 2>/dev/null || true)
+    [[ -n "$shown" ]] || { echo "missed: '$show_key' is not a missed reminder" >&2; exit 1; }
+    printf '%s\n' "$shown"
+    return 0
+  fi
 
   if [[ $ack_all -eq 0 && -z "$ack_keys" ]]; then
     jq -r --argjson now "$now_epoch" --argjson grace "$grace" "$JQ_CRONLIB"'
@@ -1243,13 +1258,13 @@ cmd_missed() {
   now_iso=$(iso_now)
   keys_json=$(printf '%s' "$ack_keys" | jq -R -s -c 'split("\n") | map(select(length > 0))')
   unknown=$(jq -r --argjson now "$now_epoch" --argjson grace "$grace" --argjson keys "$keys_json" "$JQ_CRONLIB"'
-    [.entries[] | select(_missed_pending($now; $grace)) | .key] as $pending
-    | $keys[] | select(. as $k | ($pending | any(. == $k)) | not)
+    [.entries[] | select(_missed_untold($now)) | .key] as $untold
+    | $keys[] | select(. as $k | ($untold | any(. == $k)) | not)
   ' "$REGISTRY" 2>/dev/null || true)
   updated=$(jq --argjson now "$now_epoch" --argjson grace "$grace" --argjson keys "$keys_json" \
       --argjson all "$ack_all" --arg nowIso "$now_iso" "$JQ_CRONLIB"'
     .entries |= map(
-      if _missed_pending($now; $grace) and ($all == 1 or (.key as $k | $keys | any(. == $k))) then
+      if ($all == 1 and _missed_pending($now; $grace)) or (_missed_untold($now) and (.key as $k | $keys | any(. == $k))) then
         .missedNotifiedAt = $nowIso | ._acked = true
       else . end)
     | ([.entries[] | select(._acked == true) | .key]) as $acked
@@ -1312,7 +1327,7 @@ Usage:
   writeback.sh prune-expired
   writeback.sh recreate-args --key <k>     (one JSON line: exact CronCreate args)
   writeback.sh mark-fired < <UserPromptSubmit payload>   (hooks/cron-fired.sh)
-  writeback.sh missed [--grace <sec>] [--ack <k>]... [--ack-all]
+  writeback.sh missed [--grace <sec>] [--show <k>] [--ack <k>]... [--ack-all]
 
 Env:
   CLAUDE_PROJECT_DIR  Root of the agent workspace (default: \$PWD).
