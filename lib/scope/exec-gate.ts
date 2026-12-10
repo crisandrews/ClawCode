@@ -92,8 +92,9 @@ export const DEFAULT_DENYLIST_TOOLS: readonly string[] = [
   "Edit",
   "MultiEdit",
   "NotebookEdit",
-  // MCP tool names use the prefix from `.mcp.json:mcpServers.<name>`.
-  // ClawCode registers as `clawcode`; claude-whatsapp registers as `whatsapp`.
+  // MCP tools are listed as `mcp__<server>__<tool>` (ClawCode's server is
+  // `clawcode`, claude-whatsapp's is `whatsapp`). A plugin install prefixes
+  // them (`mcp__plugin_agent_clawcode__…`); `toolListIncludes` matches both.
   "mcp__clawcode__agent_config",
   "mcp__clawcode__skill_install",
   "mcp__clawcode__skill_remove",
@@ -117,6 +118,33 @@ export const DEFAULT_ALLOWLIST_TOOLS: readonly string[] = [
   "mcp__clawcode__voice_speak",
   "mcp__clawcode__voice_transcribe",
 ];
+
+const PLUGIN_MCP_PREFIX = "mcp__plugin_";
+
+/** True when `toolName` is `entry`, or the same MCP tool registered by a
+ *  Claude Code plugin. Tool lists (the defaults above and `execGate.tools`)
+ *  name MCP tools as `.mcp.json` registers them, `mcp__<server>__<tool>`,
+ *  while a server shipped inside a plugin is named
+ *  `mcp__plugin_<plugin>_<server>__<tool>`: installed from the marketplace,
+ *  ClawCode's tools are `mcp__plugin_agent_clawcode__*` and claude-whatsapp's
+ *  are `mcp__plugin_whatsapp_whatsapp__*`. Matching only the exact string let
+ *  the default denylist miss ClawCode's own tools on every plugin install.
+ *  An entry already written in the plugin form still matches exactly. */
+export function toolEntryMatches(entry: string, toolName: string): boolean {
+  if (entry === toolName) return true;
+  if (!entry.startsWith("mcp__") || entry.startsWith(PLUGIN_MCP_PREFIX)) return false;
+  if (!toolName.startsWith(PLUGIN_MCP_PREFIX)) return false;
+  const serverAndTool = entry.slice("mcp__".length);
+  const sep = serverAndTool.indexOf("__");
+  if (sep <= 0 || sep + 2 >= serverAndTool.length) return false;
+  const suffix = `_${serverAndTool}`;
+  // The plugin segment between the prefix and `_<server>__<tool>` must not be empty.
+  return toolName.length > PLUGIN_MCP_PREFIX.length + suffix.length && toolName.endsWith(suffix);
+}
+
+export function toolListIncludes(tools: readonly string[], toolName: string): boolean {
+  return tools.some((entry) => toolEntryMatches(entry, toolName));
+}
 
 export type ExecGateMode = "off" | "shadow" | "enforce";
 export type ExecGatePolicy = "denylist" | "allowlist";
@@ -380,10 +408,10 @@ export function resolve(input: ResolverInput): ResolverDecision {
   function wouldBlockUnder(h: NonOwnerHit): boolean {
     if (inHardDeny) return true;
     if (h.armed.execGate.policy === "denylist") {
-      return h.armed.execGate.tools.includes(input.toolName);
+      return toolListIncludes(h.armed.execGate.tools, input.toolName);
     }
     // allowlist
-    return !h.armed.execGate.tools.includes(input.toolName);
+    return !toolListIncludes(h.armed.execGate.tools, input.toolName);
   }
 
   // Try enforce hits first.
