@@ -1,4 +1,4 @@
-/* scope-exec-gate-bundle@6e1eed362681749cf2962d1edfca4a6e5bde1ba49e6354ea7f968ec6cf1e052b */
+/* scope-exec-gate-bundle@557d83671f9ef7f55958fb8ccfb532fc38edab2beb0ac11d5fcd25da54e01841 */
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1297,8 +1297,9 @@ var DEFAULT_DENYLIST_TOOLS = [
   "Edit",
   "MultiEdit",
   "NotebookEdit",
-  // MCP tool names use the prefix from `.mcp.json:mcpServers.<name>`.
-  // ClawCode registers as `clawcode`; claude-whatsapp registers as `whatsapp`.
+  // MCP tools are listed as `mcp__<server>__<tool>` (ClawCode's server is
+  // `clawcode`, claude-whatsapp's is `whatsapp`). A plugin install prefixes
+  // them (`mcp__plugin_agent_clawcode__…`); `toolListIncludes` matches both.
   "mcp__clawcode__agent_config",
   "mcp__clawcode__skill_install",
   "mcp__clawcode__skill_remove",
@@ -1319,6 +1320,20 @@ var DEFAULT_ALLOWLIST_TOOLS = [
   "mcp__clawcode__voice_speak",
   "mcp__clawcode__voice_transcribe"
 ];
+var PLUGIN_MCP_PREFIX = "mcp__plugin_";
+function toolEntryMatches(entry, toolName) {
+  if (entry === toolName) return true;
+  if (!entry.startsWith("mcp__") || entry.startsWith(PLUGIN_MCP_PREFIX)) return false;
+  if (!toolName.startsWith(PLUGIN_MCP_PREFIX)) return false;
+  const serverAndTool = entry.slice("mcp__".length);
+  const sep = serverAndTool.indexOf("__");
+  if (sep <= 0 || sep + 2 >= serverAndTool.length) return false;
+  const suffix = `_${serverAndTool}`;
+  return toolName.length > PLUGIN_MCP_PREFIX.length + suffix.length && toolName.endsWith(suffix);
+}
+function toolListIncludes(tools, toolName) {
+  return tools.some((entry) => toolEntryMatches(entry, toolName));
+}
 function resolve(input) {
   const now = input.now ?? Date.now();
   const reader = input.reader ?? new EnvelopeReader();
@@ -1408,9 +1423,9 @@ function resolve(input) {
   function wouldBlockUnder(h) {
     if (inHardDeny) return true;
     if (h.armed.execGate.policy === "denylist") {
-      return h.armed.execGate.tools.includes(input.toolName);
+      return toolListIncludes(h.armed.execGate.tools, input.toolName);
     }
-    return !h.armed.execGate.tools.includes(input.toolName);
+    return !toolListIncludes(h.armed.execGate.tools, input.toolName);
   }
   const enforceHits = effectiveHits.filter((h) => h.armed.execGate.mode === "enforce");
   for (const h of enforceHits) {

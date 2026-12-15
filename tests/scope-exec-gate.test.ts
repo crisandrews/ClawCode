@@ -698,6 +698,51 @@ check("F0d private Live guard preserves execution opt-in, shadow, owner and work
   }
 });
 
+check("F0e tool lists match plugin-installed MCP names (mcp__plugin_<plugin>_<server>__<tool>)", () => {
+  const cd = mkChannelDir();
+  try {
+    writeEnvelope(cd, freshTok(), { senderId: NON_OWNER_JID });
+    withTrustDir(() => {
+      // The default denylist must catch ClawCode's own sensitive tools under both registrations.
+      for (const name of ["agent_config", "skill_install", "skill_remove", "dream"]) {
+        for (const tool of [`mcp__clawcode__${name}`, `mcp__plugin_agent_clawcode__${name}`]) {
+          const armed = armedWA(cd, { policy: "denylist", tools: [...DEFAULT_DENYLIST_TOOLS] });
+          const result = resolve(baseInput(tool, {}, [armed]));
+          assert(result.decision === "block", `${tool}: default denylist must block, got ${result.decision}`);
+        }
+      }
+      // The default allowlist must keep replies and memory reads working on a plugin install.
+      for (const tool of [
+        "mcp__plugin_whatsapp_whatsapp__reply",
+        "mcp__plugin_whatsapp_whatsapp__react",
+        "mcp__plugin_agent_clawcode__memory_search",
+        "mcp__plugin_agent_clawcode__voice_speak",
+      ]) {
+        const armed = armedWA(cd, { policy: "allowlist", tools: [...DEFAULT_ALLOWLIST_TOOLS] });
+        const result = resolve(baseInput(tool, {}, [armed]));
+        assert(result.decision === "allow", `${tool}: default allowlist must allow, got ${result.decision}`);
+      }
+      // Matching is by server and tool: another server, a longer tool name or an empty plugin segment don't match.
+      for (const tool of [
+        "mcp__plugin_agent_other__agent_config",
+        "mcp__plugin_agent_clawcode__agent_config_extra",
+        "mcp__plugin__clawcode__agent_config",
+        "mcp__otherclawcode__agent_config",
+      ]) {
+        const armed = armedWA(cd, { policy: "allowlist", tools: ["mcp__clawcode__agent_config"] });
+        const result = resolve(baseInput(tool, {}, [armed]));
+        assert(result.decision === "block", `${tool}: must not match mcp__clawcode__agent_config, got ${result.decision}`);
+      }
+      // An entry written in the plugin form keeps matching exactly, and only exactly.
+      const explicit = armedWA(cd, { policy: "denylist", tools: ["mcp__plugin_agent_clawcode__dream"] });
+      assert(resolve(baseInput("mcp__plugin_agent_clawcode__dream", {}, [explicit])).decision === "block", "plugin-form entry must still match itself");
+      assert(resolve(baseInput("mcp__clawcode__dream", {}, [explicit])).decision === "allow", "plugin-form entry must not widen to other registrations");
+    });
+  } finally {
+    fs.rmSync(cd, { recursive: true, force: true });
+  }
+});
+
 check("F1 Bash hard-deny under armed + non-owner regardless of command content", () => {
   const cd = mkChannelDir();
   writeEnvelope(cd, freshTok(), { senderId: NON_OWNER_JID });

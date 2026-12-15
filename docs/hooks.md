@@ -37,13 +37,11 @@ This prevents memory loss during long sessions. Without it, context compression 
 
 ## Stop
 
-**When:** The agent is about to stop (user closing the session).
+**When:** Every time Claude finishes a response, so at the end of every turn, not only when the session closes.
 
 **What it does:**
-- Reminds the agent to write a brief session summary to `memory/YYYY-MM-DD.md`
-- Includes: what was discussed, decisions made, open items
-
-This ensures the next session has context about what happened, even if the user doesn't explicitly save anything.
+- Prints a one-line reminder to write a brief session summary to `memory/YYYY-MM-DD.md` (what was discussed, decisions made, open items). Claude Code shows a Stop hook's output in the transcript view, not to the model, so this is a note for you: the agent doesn't act on it. To save a summary, use `/agent:new` or ask the agent.
+- Runs `hooks/live-observe.mjs`. When LiveBridge's hook observation is on, it records that the turn ended (metadata only, never the transcript); otherwise it does nothing. See [live-bridge.md](live-bridge.md).
 
 ## SessionEnd
 

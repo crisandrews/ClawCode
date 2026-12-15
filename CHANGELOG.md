@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- Lib/scope (exec gate): tool lists now match plugin-installed MCP names. The default denylist and allowlist, and `execGate.tools`, name MCP tools the way `.mcp.json` registers them (`mcp__clawcode__agent_config`), but installed from the marketplace they are `mcp__plugin_agent_clawcode__agent_config`, and the gate compared exact strings. On channels where the gate is on, a plugin install's denylist never blocked `agent_config`, `skill_install`, `skill_remove` or `dream` on non-owner turns, and its allowlist blocked WhatsApp `reply` and `react`. An entry in the `mcp__<server>__<tool>` form now also matches `mcp__plugin_<plugin>_<server>__<tool>`; an entry written in the plugin form still matches only itself. The hook bundle is rebuilt and test F0e covers both forms.
+- Docs/hooks: the Stop hook runs at the end of every turn, not when the session closes, and Claude Code shows its output in the transcript, not to the model.
+
+### Added
+
+- Skills/doorman (new): `/agent:doorman status|setup` and owner-approved sign-ins through [Doorman](https://github.com/crisandrews/doorman), a separate, open-source macOS credential broker. The agent asks for a sign-in, sends the owner the one-time approval link, and continues in its own Chrome (option B of `/agent:computer`) once Doorman hands over the session; it never sees, types or stores the password. Only the owner can start a sign-in, links never go to memory or logs, and every automatic (remembered) sign-in is reported. Docs: `docs/doorman.md`, plus links from the README, `docs/computer.md` and `docs/INDEX.md`.
+
 ## [1.9.0] — 2026-12-08
 
 ### Why this release matters
