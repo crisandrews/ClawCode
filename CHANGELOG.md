@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-12-20
+
+### Why this release matters
+
+When ClawCode is installed as a plugin from a marketplace, Claude Code names its MCP tools `mcp__plugin_agent_clawcode__…`, but the exec gate's default lists and `execGate.tools` use the `.mcp.json` names (`mcp__clawcode__…`), and the gate compared exact strings. On channels where the gate is on, the denylist therefore never blocked `agent_config`, `skill_install`, `skill_remove` or `dream` on non-owner turns, and the allowlist blocked WhatsApp `reply` and `react`. The gate now matches both forms. If you run the exec gate on a messaging channel, update.
+
+The release also adds `/agent:doorman`: owner-approved sign-ins through [Doorman](https://github.com/crisandrews/doorman), a separate, open-source macOS credential broker. The agent asks for a sign-in, the owner approves it on their phone, and the agent continues in its own Chrome without ever seeing, typing or storing the password.
+
 ### Fixes
 
 - Lib/scope (exec gate): tool lists now match plugin-installed MCP names. The default denylist and allowlist, and `execGate.tools`, name MCP tools the way `.mcp.json` registers them (`mcp__clawcode__agent_config`), but installed from the marketplace they are `mcp__plugin_agent_clawcode__agent_config`, and the gate compared exact strings. On channels where the gate is on, a plugin install's denylist never blocked `agent_config`, `skill_install`, `skill_remove` or `dream` on non-owner turns, and its allowlist blocked WhatsApp `reply` and `react`. An entry in the `mcp__<server>__<tool>` form now also matches `mcp__plugin_<plugin>_<server>__<tool>`; an entry written in the plugin form still matches only itself. The hook bundle is rebuilt and test F0e covers both forms.
@@ -10,6 +18,12 @@
 ### Added
 
 - Skills/doorman (new): `/agent:doorman status|setup` and owner-approved sign-ins through [Doorman](https://github.com/crisandrews/doorman), a separate, open-source macOS credential broker. The agent asks for a sign-in, sends the owner the one-time approval link, and continues in its own Chrome (option B of `/agent:computer`) once Doorman hands over the session; it never sees, types or stores the password. Only the owner can start a sign-in, links never go to memory or logs, and every automatic (remembered) sign-in is reported. Docs: `docs/doorman.md`, plus links from the README, `docs/computer.md` and `docs/INDEX.md`.
+
+### Compatibility
+
+- No configuration changes. Tool lists written in the `mcp__<server>__<tool>` form now also match the plugin-installed names; entries written in the plugin form still match only themselves.
+- Restart Claude Code after updating — every session that runs in the agent's workspace — so hooks and the MCP server run from the new version; `/mcp` reloads the MCP server but not hooks.
+- Doorman is optional, separate and macOS-only: nothing changes unless you run `/agent:doorman setup`.
 
 ## [1.9.0] — 2026-12-08
 
