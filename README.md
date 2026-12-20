@@ -250,6 +250,19 @@ Computer use and option B are macOS-only. The setup is idempotent, never replace
 
 Full details: [`docs/computer.md`](docs/computer.md)
 
+### [Signed-in websites (Doorman)](#signed-in-websites-doorman)
+
+With option B someone still has to log into each site by hand at the Mac, because the agent never types passwords. [Doorman](https://github.com/crisandrews/doorman) removes that step without giving the agent the password: the agent asks for a sign-in, you approve it on your phone (your password manager fills in Doorman's page), and Doorman signs in with its own browser, checks that the password didn't leak and hands only the session to the agent's Chrome. Doorman is a separate, open-source macOS service; ClawCode ships the skill that talks to it.
+
+```
+/agent:doorman setup      # guided install, one step at a time (you run the sudo step)
+/agent:doorman status
+```
+
+After that, ask the agent to sign in to a site from any channel: it sends you the approval link and continues once the session arrives. Only the owner can start a sign-in.
+
+Full details: [`docs/doorman.md`](docs/doorman.md)
+
 ### [Channel scope](#channel-scope)
 
 When the agent indexes messaging-channel logs into its memory (WhatsApp via `claude-whatsapp`), it can apply per-channel scope filtering so the agent only sees what the operator is allowed to see — mirroring the upstream plugin's own access governance.
@@ -350,6 +363,7 @@ Full details: [`docs/crons.md`](docs/crons.md)
 | `/agent:service install\|status\|uninstall\|logs` | Always-on background service |
 | `/agent:voice status\|setup` | TTS / STT backends |
 | `/agent:computer setup\|status\|disable` | Browser and Mac control: integrated (Claude in Chrome + computer use) or separate (own Chrome + Playwright, private Peekaboo), or both |
+| `/agent:doorman setup\|status` | Signed-in websites through Doorman: guided setup, status and owner-approved sign-ins; the agent never sees the password |
 | `/agent:messaging` | Set up WhatsApp, Telegram, Discord, iMessage, Slack |
 | `/agent:crons` / `/agent:reminders` | Manage reminders: list, add, delete, pause, reconcile, import |
 | `/agent:heartbeat` | Memory consolidation and periodic checks |

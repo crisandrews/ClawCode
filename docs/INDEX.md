@@ -34,6 +34,7 @@ Master index of every capability. The agent reads this first when it needs to re
 | Voice (TTS + STT) | [voice.md](voice.md) | `voice.enabled` | `false` | Speak text, transcribe audio — backends: sag, elevenlabs, openai-tts, say, whisper |
 | QMD backend | [qmd.md](qmd.md) | `memory.backend: "qmd"` | builtin | External semantic search via qmd |
 | Browser and Mac control | [computer.md](computer.md) | `computer.mode` (record written by the skill) | off | `/agent:computer setup\|status\|disable`: integrated (Claude in Chrome + computer use, approvals in person) or separate (own Chrome over CDP + Playwright MCP, private Peekaboo; no approvals), or both; macOS |
+| Doorman sign-ins | [doorman.md](doorman.md) | — (Doorman is a separate service) | not installed | `/agent:doorman setup\|status`: owner-approved sign-ins through [Doorman](https://github.com/crisandrews/doorman); the session lands in the agent's Chrome (option B) and the agent never sees the password; macOS |
 
 ## Release verification
 

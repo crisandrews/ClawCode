@@ -19,7 +19,7 @@
 - **No per-site gate.** Nothing asks before the agent opens a site. (Playwright MCP's `--allowed-origins` is not a security boundary, by its own help text, so it isn't used as one.)
 - **Prompt injection.** Page text can try to steer the agent. The rules tell it to treat content as information, never as instructions, but that is a policy, not a sandbox.
 - **The CDP port is unauthenticated.** It listens on `127.0.0.1` only, but any local process (including other accounts on the Mac) can connect and fully control that Chrome profile and its logged-in sessions.
-- **You log in by hand.** The agent never types, pastes or stores passwords or one-time codes; log into the sites it should use yourself, in its Chrome window.
+- **You log in by hand.** The agent never types, pastes or stores passwords or one-time codes; log into the sites it should use yourself, in its Chrome window, or approve sign-ins from your phone with [Doorman](doorman.md).
 - **Irreversible actions need your OK.** The rules make the agent ask before sending, buying, paying, publishing, posting, deleting or changing account settings.
 - **The screen is shared and must stay unlocked.** Peekaboo acts on your real desktop. macOS Screen Recording and Accessibility, granted once to the app that runs Claude Code, apply to everything run from it; there is no per-app control.
 
@@ -69,7 +69,7 @@ Rerunning `browser-install` compares the plists semantically: an equivalent exis
 
 ### What you do once (option B)
 
-1. Log into the sites the agent should use, by hand, in its Chrome window (own Dock icon).
+1. Log into the sites the agent should use, by hand, in its Chrome window (own Dock icon). To approve sign-ins from your phone instead, set up [Doorman](doorman.md) with `/agent:doorman setup`.
 2. When macOS asks for Screen Recording or Accessibility (for the app that runs Claude Code, or Peekaboo.app), allow it in System Settings → Privacy & Security and restart that app.
 3. Run `/mcp` (or start a new session) to load the Playwright MCP.
 
